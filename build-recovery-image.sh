@@ -477,20 +477,34 @@ if [ "${ENABLE_SSH:-1}" = "1" ]; then
     fi
 fi
 
-# Self-disabling ssh host key regeneration (firstboot was removed above).
+# RPi OS's first-boot wizard reads userconf.txt from the boot partition. We
+# create the user in the chroot instead (so it survives reset-to-stock), so this
+# service has nothing to do and fails noisily on every boot. Turn it off.
+systemctl disable userconfig.service 2>/dev/null || true
+
+# Generate SSH host keys once, on first boot. Use `ssh-keygen -A` -- it creates
+# any missing host keys non-interactively and exits. (Do NOT use
+# `dpkg-reconfigure openssh-server` here: it goes through debconf, which can
+# block waiting for input at early boot and hangs the job.)
 cat > /etc/systemd/system/regen-ssh-hostkeys.service <<'UNIT'
 [Unit]
-Description=Regenerate SSH host keys once
+Description=Generate SSH host keys if missing
 ConditionPathExists=!/var/lib/.ssh-hostkeys-done
 Before=ssh.service
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'rm -f /etc/ssh/ssh_host_*; dpkg-reconfigure -f noninteractive openssh-server; touch /var/lib/.ssh-hostkeys-done'
+ExecStart=/usr/bin/ssh-keygen -A
+ExecStart=/bin/touch /var/lib/.ssh-hostkeys-done
+TimeoutStartSec=60
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 UNIT
 systemctl enable regen-ssh-hostkeys.service || true
+
+# Ship the image WITH host keys already present, so the unit is a no-op on a
+# healthy boot and SSH is never gated on key generation.
+ssh-keygen -A >/dev/null 2>&1 || true
 CHROOT
 
 umount "$MNT_ROOT/run"  2>/dev/null || true
