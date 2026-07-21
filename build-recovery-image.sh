@@ -300,10 +300,24 @@ prereqs() { echo "$PREREQ"; }
 case "$1" in prereqs) prereqs; exit 0;; esac
 . /scripts/functions
 
-BOOTDEV="$(blkid -L bootfs 2>/dev/null || true)"
+# Give udev time to populate /dev and blkid's view of labels; early initramfs
+# often has neither ready, which made label lookups silently return nothing.
+wait_for_udev 10 2>/dev/null || sleep 3
+
+# Find a device by label robustly: blkid -L, then a filesystem scan fallback.
+find_label() {
+    _d="$(blkid -L "$1" 2>/dev/null || true)"
+    [ -n "$_d" ] && { echo "$_d"; return 0; }
+    blkid 2>/dev/null | sed -n "s/^\([^:]*\):.*LABEL=\"$1\".*/\1/p" | head -n1
+}
+
+BOOTDEV="$(find_label bootfs)"
 [ -n "$BOOTDEV" ] || exit 0
 mkdir -p /rec-boot
 mount -t vfat -o rw "$BOOTDEV" /rec-boot 2>/dev/null || exit 0
+
+# Breadcrumb so we can tell from a booted system that the hook actually ran.
+echo "zz-recovery ran: $(cat /proc/uptime 2>/dev/null)" > /rec-boot/.recovery-ran 2>/dev/null || true
 
 if [ ! -f /rec-boot/.restore-stock ]; then
     umount /rec-boot 2>/dev/null || true
@@ -312,18 +326,23 @@ fi
 
 log_begin_msg "RECOVERY: restoring factory root filesystem"
 
-RECDEV="$(blkid -L recovery 2>/dev/null || true)"
-ROOTDEV="$(resolve_device "${ROOT}" 2>/dev/null || echo "${ROOT}")"
+RECDEV="$(find_label recovery)"
+ROOTDEV="$(resolve_device "${ROOT}" 2>/dev/null || true)"
+# root= is now LABEL=rootfs; resolve_device may not handle LABEL= this early.
+[ -n "$ROOTDEV" ] && [ -e "$ROOTDEV" ] || ROOTDEV="$(find_label rootfs)"
 
+# Transient failure to find devices: keep the flag and retry next boot rather
+# than silently giving up.
 if [ -z "$RECDEV" ] || [ -z "$ROOTDEV" ] || [ ! -e "$ROOTDEV" ]; then
-    log_failure_msg "RECOVERY: could not locate recovery/root devices; skipping"
-    rm -f /rec-boot/.restore-stock; umount /rec-boot 2>/dev/null || true
+    log_failure_msg "RECOVERY: could not locate recovery/root devices; will retry next boot"
+    echo "FAIL: RECDEV=[$RECDEV] ROOTDEV=[$ROOTDEV] ROOT=[$ROOT]" >> /rec-boot/.recovery-ran 2>/dev/null || true
+    umount /rec-boot 2>/dev/null || true
     exit 0
 fi
 
 mkdir -p /rec
 mount -t ext4 -o ro "$RECDEV" /rec 2>/dev/null \
-    || { log_failure_msg "RECOVERY: cannot mount recovery"; rm -f /rec-boot/.restore-stock; exit 0; }
+    || { log_failure_msg "RECOVERY: cannot mount recovery"; umount /rec-boot 2>/dev/null || true; exit 0; }
 
 if [ ! -f /rec/root.img.zst ]; then
     log_failure_msg "RECOVERY: snapshot missing"
@@ -360,12 +379,31 @@ log_end_msg
 EOS
 chmod 0755 "$MNT_ROOT/etc/initramfs-tools/scripts/init-premount/zz-recovery"
 
-# 5d. Point root= at p2 and remove the stock first-boot auto-resize (it would
-#     grow p2 over our p3). Enable auto_initramfs so firmware loads our initrd.
+# 5d. Convert root/boot references from PARTUUID to LABEL, and remove the stock
+#     first-boot auto-resize (it would grow p2 over our p3). Enable
+#     auto_initramfs so firmware loads our initrd.
+#
+#     WHY LABELS: a raw-image restore carries the fstab from the BUILD host, but
+#     PARTUUIDs come from the disk it was FLASHED to -- so after reset-to-stock
+#     the snapshot's PARTUUIDs would not match this eMMC and boot drops to
+#     emergency mode. Labels (bootfs/rootfs) are identical on every device, so
+#     they survive any flash + restore. This is the fix for that bug.
 CMDLINE="$MNT_ROOT/boot/firmware/cmdline.txt"
 CONFIG="$MNT_ROOT/boot/firmware/config.txt"
 if [ -f "$CMDLINE" ]; then
     sed -i 's# init=/usr/lib/raspberrypi-sys-mods/firstboot##g; s# init=/usr/lib/raspi-config/init_resize\.sh##g' "$CMDLINE"
+    # root=PARTUUID=xxxx-02  ->  root=LABEL=rootfs
+    sed -i 's#root=PARTUUID=[^ ]*#root=LABEL=rootfs#' "$CMDLINE"
+fi
+# /etc/fstab: swap the root/boot PARTUUID rows for label rows (match by
+# mountpoint so it's robust regardless of the disk id in the image).
+FSTAB="$MNT_ROOT/etc/fstab"
+if [ -f "$FSTAB" ]; then
+    awk '
+        $2=="/boot/firmware" && $1 ~ /^PARTUUID=/ { $1="LABEL=bootfs" }
+        $2=="/"              && $1 ~ /^PARTUUID=/ { $1="LABEL=rootfs" }
+        { print }
+    ' "$FSTAB" > "$FSTAB.tmp" && mv "$FSTAB.tmp" "$FSTAB"
 fi
 if [ -f "$CONFIG" ] && ! grep -q '^auto_initramfs=1' "$CONFIG"; then
     printf '\n# Load initramfs (recovery mechanism)\nauto_initramfs=1\n' >> "$CONFIG"
@@ -412,14 +450,30 @@ fi
 KVER="$(ls /lib/modules 2>/dev/null | sort -V | tail -1)"
 command -v update-initramfs >/dev/null 2>&1 \
     || { echo "FATAL: update-initramfs not found in chroot (PATH/initramfs-tools problem)" >&2; exit 1; }
-if [ -n "$KVER" ]; then
-    update-initramfs -c -k "$KVER" || update-initramfs -u
-else
-    update-initramfs -u
-fi
+
+# Regenerate the initramfs for ALL installed kernels. CRITICAL: the CM5 (and
+# any BCM2712 Pi) boots /boot/firmware/initramfs_2712, which is a DIFFERENT file
+# from initramfs8. Building only one kernel (-k "$KVER") left the CM5's
+# initramfs as the stale base-image version, so the recovery hook never ran.
+# Delete existing initrds first so -c does a clean rebuild instead of skipping.
+rm -f /boot/initrd.img-* 2>/dev/null || true
+update-initramfs -c -k all 2>/dev/null || update-initramfs -u -k all || update-initramfs -u
+
+# raspi-firmware copies /boot/initrd.img-* onto /boot/firmware/initramfs{8,_2712}
+# via a post-update hook. Confirm the firmware initramfs the Pi actually loads is
+# NEWER than our hook -- if any is older, it's stale and recovery would silently
+# not run (this exact bug shipped once). Fail the build rather than ship it.
+HOOK=/etc/initramfs-tools/scripts/init-premount/zz-recovery
+for f in /boot/firmware/initramfs8 /boot/firmware/initramfs_2712; do
+    [ -f "$f" ] || continue
+    if [ "$f" -ot "$HOOK" ]; then
+        echo "FATAL: $f is older than the recovery hook -- stale initramfs, recovery would not run" >&2
+        exit 1
+    fi
+done
 # The recovery mechanism lives in the initramfs -- no initrd, no recovery.
-ls /boot/initrd.img-* /boot/firmware/initramfs* >/dev/null 2>&1 \
-    || { echo "FATAL: no initramfs was produced; recovery would not work" >&2; exit 1; }
+ls /boot/firmware/initramfs* >/dev/null 2>&1 \
+    || { echo "FATAL: no firmware initramfs was produced; recovery would not work" >&2; exit 1; }
 
 # --- Localisation (baked in, survives reset). RPi OS defaults to GB. ---------
 # Locale
@@ -438,7 +492,9 @@ if [ -n "${TIMEZONE:-}" ] && [ -f "/usr/share/zoneinfo/$TIMEZONE" ]; then
 elif [ -n "${TIMEZONE:-}" ]; then
     echo "WARNING: unknown timezone '$TIMEZONE'; leaving default" >&2
 fi
-# Console / X keyboard layout
+# Console / X keyboard layout (system default). The DESKTOP session layout is
+# seeded separately AFTER the user is created (see below) -- it lives in the
+# user's home and does not inherit from /etc/default/keyboard.
 if [ -n "${KEYMAP:-}" ]; then
     cat > /etc/default/keyboard <<KBD
 XKBMODEL="pc105"
@@ -448,7 +504,7 @@ XKBOPTIONS=""
 BACKSPACE="guess"
 KBD
     dpkg-reconfigure -f noninteractive keyboard-configuration >/dev/null 2>&1 || true
-    echo "Keyboard: $KEYMAP"
+    echo "Keyboard (console): $KEYMAP"
 fi
 
 # Create the primary user, baked into the snapshot so it survives reset.
@@ -468,6 +524,50 @@ if [ -n "${USERNAME:-}" ]; then
         fi
     done
     echo "Created user: $USERNAME"
+
+    # Seed the DESKTOP session keyboard layout (separate from /etc/default/
+    # keyboard, and not inherited from it -- this is why the console can be 'us'
+    # while the desktop types GB). Cover both Wayland stacks and X11 so it's
+    # correct regardless of what Trixie's desktop uses. Runs here because the
+    # user's home must exist first.
+    if [ -n "${KEYMAP:-}" ]; then
+        UHOME="$(getent passwd "$USERNAME" | cut -d: -f6)"
+        UHOME="${UHOME:-/home/$USERNAME}"
+        install -d -m 0755 "$UHOME/.config" "$UHOME/.config/labwc" "$UHOME/.config/autostart"
+
+        # wayfire (RPi OS default desktop): [input] xkb_layout
+        WF="$UHOME/.config/wayfire.ini"
+        if [ -f "$WF" ] && grep -q '^\[input\]' "$WF"; then
+            if grep -q '^xkb_layout' "$WF"; then
+                sed -i "s/^xkb_layout.*/xkb_layout = $KEYMAP/" "$WF"
+            else
+                sed -i "/^\[input\]/a xkb_layout = $KEYMAP" "$WF"
+            fi
+        else
+            printf '[input]\nxkb_layout = %s\n' "$KEYMAP" >> "$WF"
+        fi
+
+        # labwc: environment XKB_DEFAULT_LAYOUT
+        LE="$UHOME/.config/labwc/environment"
+        if [ -f "$LE" ] && grep -q '^XKB_DEFAULT_LAYOUT' "$LE"; then
+            sed -i "s/^XKB_DEFAULT_LAYOUT=.*/XKB_DEFAULT_LAYOUT=$KEYMAP/" "$LE"
+        else
+            printf 'XKB_DEFAULT_LAYOUT=%s\n' "$KEYMAP" >> "$LE"
+        fi
+
+        # X11 / LXDE: setxkbmap at session start
+        cat > "$UHOME/.config/autostart/keyboard-layout.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Keyboard layout
+Exec=sh -c 'setxkbmap $KEYMAP || true'
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
+DESK
+
+        chown -R "$USERNAME:$USERNAME" "$UHOME/.config" 2>/dev/null || true
+        echo "Keyboard (desktop): $KEYMAP seeded (wayfire/labwc/X11)"
+    fi
 fi
 
 # Enable SSH inside the image (survives reset).
@@ -481,6 +581,49 @@ fi
 # create the user in the chroot instead (so it survives reset-to-stock), so this
 # service has nothing to do and fails noisily on every boot. Turn it off.
 systemctl disable userconfig.service 2>/dev/null || true
+
+# Is this a desktop image? (Trixie desktop uses wayfire/labwc, so an lxsession
+# check alone would miss it.)
+IS_DESKTOP=0
+if dpkg -s raspberrypi-ui-mods >/dev/null 2>&1 || [ -d /etc/lightdm ] \
+   || command -v wayfire >/dev/null 2>&1 || [ -d /etc/xdg/lxsession ]; then
+    IS_DESKTOP=1
+fi
+
+# --- Desktop first-boot wizard (piwiz) ---
+# A stock desktop image has NO user and autologins into the throwaway
+# 'rpi-first-boot-wizard' account; the wizard creates the real user and repoints
+# autologin when it finishes. We create the user ourselves, so we must ALSO
+# repoint autologin -- otherwise the box logs into the wizard account with the
+# wizard removed, giving a bare wallpaper and no panel.
+if [ "$IS_DESKTOP" = "1" ] && [ -n "${USERNAME:-}" ]; then
+    # Remove the wizard entirely.
+    apt-get purge -y piwiz >/dev/null 2>&1 || rm -f /etc/xdg/autostart/piwiz.desktop || true
+    # Desktop autologin as the real user. raspi-config picks the autologin user
+    # from SUDO_USER -- set it, or it targets an empty user (blank desktop).
+    if command -v raspi-config >/dev/null 2>&1; then
+        SUDO_USER="$USERNAME" raspi-config nonint do_boot_behaviour B4 2>/dev/null || true
+    fi
+    # Belt-and-suspenders: repoint any lightdm autologin at the real user.
+    for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do
+        [ -f "$f" ] && sed -i "s/^autologin-user=.*/autologin-user=$USERNAME/" "$f" 2>/dev/null || true
+    done
+    echo "Desktop autologin set to: $USERNAME (wizard removed)"
+fi
+
+# Browser preference: make Firefox the default (install it if the image shipped
+# only Chromium).
+if [ "$IS_DESKTOP" = "1" ]; then
+    if ! command -v firefox >/dev/null 2>&1; then
+        apt-get install -y firefox >/dev/null 2>&1 || apt-get install -y firefox-esr >/dev/null 2>&1 || true
+    fi
+    FF="$(command -v firefox || command -v firefox-esr || true)"
+    if [ -n "$FF" ]; then
+        update-alternatives --set x-www-browser "$FF" 2>/dev/null || true
+        update-alternatives --set gnome-www-browser "$FF" 2>/dev/null || true
+        echo "Default browser: $FF"
+    fi
+fi
 
 # Generate SSH host keys once, on first boot. Use `ssh-keygen -A` -- it creates
 # any missing host keys non-interactively and exits. (Do NOT use
