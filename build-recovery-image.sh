@@ -9,7 +9,8 @@
 # root from that snapshot, and boots back into a factory-fresh install.
 #
 # Layout of the produced image:
-#   p1  bootfs    FAT32   normal boot + recovery initramfs   (NOT restored)
+#   p1  bootfs    FAT32   normal boot + recovery initramfs   (config.txt +
+#                                                          cmdline.txt restored)
 #   p2  rootfs    ext4    the OS (grown by ROOT_GROW_MB)      (restored target)
 #   p3  recovery  ext4    root.img.zst pristine snapshot      (read-only source)
 #
@@ -37,7 +38,7 @@ set -euo pipefail
 #   raspios_lite_arm64   (default, headless)
 #   raspios_arm64        (with desktop)
 #   raspios_full_arm64   (desktop + recommended software)
-RPIOS_VARIANT="${RPIOS_VARIANT:-raspios_lite_arm64}"
+RPIOS_VARIANT="${RPIOS_VARIANT:-raspios_arm64}"
 
 # Megabytes to add to the root partition (auto-resize is disabled, so this is
 # the usable headroom the OS gets). 4096 -> roughly a 6-7 GB root for Lite.
@@ -49,6 +50,20 @@ RECOVERY_SIZE_MB="${RECOVERY_SIZE_MB:-2048}"
 
 # zstd compression level for the snapshot (1-19). Higher = smaller + slower.
 ZSTD_LEVEL="${ZSTD_LEVEL:-15}"
+
+# Files on the BOOT partition (p1) that reset-to-stock puts back.
+#
+# p1 is deliberately never wiped -- it holds the initramfs we are booting from,
+# the kernel and the GPU firmware. But hardware interfaces are configured in
+# /boot/firmware/config.txt (dtparam=i2c_arm=on, dtparam=spi=on, dtoverlay=...,
+# overclocks), so leaving p1 completely untouched means `reset-to-stock` returns
+# a "factory" root while I2C/SPI/1-Wire/UART stay enabled. Restoring just these
+# text files fixes that without touching the boot machinery.
+#
+# Space-separated, relative to the boot partition root. Set to "" to keep the
+# old behaviour of leaving the boot partition entirely alone. (No colon in the
+# expansion below: an explicitly empty value must mean "disabled", not "unset".)
+RESTORE_BOOT_FILES="${RESTORE_BOOT_FILES-config.txt cmdline.txt}"
 
 # Account + hostname baked into the IMAGE (and therefore into the recovery
 # snapshot, so they survive `reset-to-stock`). Anything left empty is prompted
@@ -66,6 +81,84 @@ ENABLE_SSH="${ENABLE_SSH:-1}"        # 1 -> enable sshd inside the image
 LOCALE="${LOCALE:-en_US.UTF-8}"          # UTF-8 locale
 TIMEZONE="${TIMEZONE:-America/New_York}" # IANA tz (Athens GA is US Eastern)
 KEYMAP="${KEYMAP:-us}"                   # console/X keyboard layout
+
+# --- New provisioning inputs (all optional; prompted on a terminal) --------
+# Contents of this host directory are copied into the created user's ~/.ssh
+# (so you can pull from GitHub / use SSH straight away). Baked in -> survives
+# reset-to-stock. Give an absolute path, e.g. /home/me/keys-for-pi.
+SSH_IMPORT_DIR="${SSH_IMPORT_DIR:-}"
+
+# Git identity written to the user's ~/.gitconfig (survives reset).
+GIT_USERNAME="${GIT_USERNAME:-}"
+GIT_EMAIL="${GIT_EMAIL:-}"
+
+# Vaultwarden is the (self-hosted, Bitwarden-compatible) SERVER. Two separate
+# clients are configured against it:
+#   * rbw          -- the CLI (unofficial Rust client; keeps keys in an agent,
+#                     so you unlock once instead of juggling BW_SESSION)
+#   * Bitwarden    -- the official Firefox extension
+# The master password is NEVER stored -- you type it once on the Pi to unlock.
+# URL must be https:// for the browser extension to accept it.
+VW_SERVER_URL="${VW_SERVER_URL:-}"       # e.g. https://vault.example.com
+VW_EMAIL="${VW_EMAIL:-}"                 # account email (used at login only)
+INSTALL_RBW="${INSTALL_RBW:-1}"          # 1 -> rbw CLI + ~/.config/rbw/config.json
+INSTALL_BW_EXT="${INSTALL_BW_EXT:-1}"    # 1 -> Bitwarden Firefox extension
+
+# How to obtain rbw. It is NOT in Debian stable (it entered unstable after
+# trixie froze), so `apt install rbw` only works on newer/testing-based images.
+#   firstboot -- (default) install on the Pi the first time it boots online,
+#                natively on real arm64 hardware. A systemd unit tries apt then
+#                cargo, is baked into the snapshot (so it survives reset), and
+#                marks itself done. Best for cross-builds, where every
+#                build-time route to an arm64 binary is slow or fragile.
+#   apt   -- apt only, at build time; warn if unavailable.
+#   cargo -- build from source at build time (SLOW, pathological under qemu).
+#   auto  -- try apt at build time; fall back to cargo ONLY on a native arm64
+#            host; otherwise fall back to the firstboot unit.
+#   none  -- do not install a binary and do not schedule one; just write config.
+# The rbw config is written in every case, so a later install needs no setup.
+RBW_INSTALL_METHOD="${RBW_INSTALL_METHOD:-firstboot}"
+
+# pinentry program rbw uses to prompt for the master password. rbw passes
+# --ttyname (and forwards DISPLAY), so a curses prompt works over SSH and in
+# any terminal -- which is why it is the default rather than a GUI one.
+# Use pinentry-gnome3 if you want a graphical prompt on the desktop.
+RBW_PINENTRY="${RBW_PINENTRY:-pinentry-curses}"
+
+# Seconds rbw keeps the master key in memory before asking again (rbw default
+# is 3600). Raise for fewer prompts, lower for tighter security.
+RBW_LOCK_TIMEOUT="${RBW_LOCK_TIMEOUT:-3600}"
+
+# Firefox add-ons (uBlock Origin + Dark Reader) plus the bookmark set. These
+# only apply to DESKTOP images (raspios_arm64 / raspios_full_arm64); Lite has
+# no browser.
+INSTALL_FF_ADDONS="${INSTALL_FF_ADDONS:-1}"
+
+# Bake the extension .xpi files INTO the image at build time (downloaded here on
+# the build host, which has reliable internet) instead of having Firefox fetch
+# them from addons.mozilla.org at first launch. This makes the add-ons immune to
+# the Pi's network at boot -- captive portals, filtered guest Wi-Fi, or Firefox
+# simply launching before the network is up (all of which cause a silent
+# ERROR_NETWORK_FAILURE and no add-ons). Strongly recommended. The XPIs live on
+# the root filesystem, so they survive reset-to-stock too.
+#   1 -> download + bake in (fall back to AMO URL for any that fail to download)
+#   0 -> old behaviour: policy points Firefox at AMO, fetched at first launch
+FF_ADDONS_BAKE="${FF_ADDONS_BAKE:-1}"
+
+# Apply a dark theme on desktop images. Uses PiXnoir -- Raspberry Pi OS's OWN
+# dark theme (the dark counterpart to the default PiXflat) -- set through the
+# desktop's native channel (a dconf/gsettings system default, the same thing the
+# Appearance Settings GUI writes). This is the *compatible* route: PiXnoir is a
+# complete theme designed for the Pi desktop, so context menus and popovers
+# render correctly. (The old GTK_THEME=Adwaita-dark env-var approach forced a
+# foreign theme globally and broke context-menu styling.) DESKTOP images only.
+#   1 -> PiXnoir dark theme, 0 -> leave the stock (light) theme.
+DARK_THEME="${DARK_THEME:-1}"
+
+# Default Wi-Fi network (NetworkManager keyfile, baked in -> survives reset).
+WIFI_SSID="${WIFI_SSID:-}"
+WIFI_PASSWORD="${WIFI_PASSWORD:-}"
+WIFI_COUNTRY="${WIFI_COUNTRY:-US}"       # regulatory domain; Wi-Fi is blocked until set
 
 # Where to work / output.
 WORKDIR="${WORKDIR:-$PWD/rpi-recovery-build}"
@@ -115,6 +208,15 @@ trap cleanup EXIT
 for t in curl xz zstd parted mkfs.ext4 e2fsck resize2fs zerofree losetup blkid; do
     command -v "$t" >/dev/null 2>&1 || die "Missing required tool: $t"
 done
+# Baking Firefox add-ons in needs unzip + python3 on the BUILD host to read each
+# XPI's extension ID. If either is missing, fall back to fetch-at-launch rather
+# than failing the whole build.
+if [ "$FF_ADDONS_BAKE" = "1" ]; then
+    if ! command -v unzip >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        warn "FF_ADDONS_BAKE=1 needs unzip+python3 on the host; not found -> add-ons will fetch from AMO at first launch instead."
+        FF_ADDONS_BAKE=0
+    fi
+fi
 
 # The target rootfs is arm64. On an arm64 host (a Pi) the chroot is native;
 # on any other host we need qemu-user + binfmt registered for aarch64.
@@ -163,6 +265,62 @@ if [ -t 0 ]; then
     read -rp "Timezone [$TIMEZONE]: " _v;       TIMEZONE="${_v:-$TIMEZONE}"
     read -rp "Keyboard layout [$KEYMAP]: " _v;  KEYMAP="${_v:-$KEYMAP}"
     unset _v
+
+    # --- New: SSH keys, git identity, Vaultwarden, Wi-Fi -------------------
+    if [ -z "$SSH_IMPORT_DIR" ]; then
+        read -rp "Folder whose contents go into ~/.ssh [Enter to skip]: " SSH_IMPORT_DIR
+    fi
+    if [ -z "$GIT_USERNAME" ]; then
+        read -rp "Git user.name [Enter to skip]: " GIT_USERNAME
+    fi
+    if [ -z "$GIT_EMAIL" ]; then
+        read -rp "Git user.email [Enter to skip]: " GIT_EMAIL
+    fi
+    if { [ "$INSTALL_RBW" = "1" ] || [ "$INSTALL_BW_EXT" = "1" ]; } && [ -z "$VW_SERVER_URL" ]; then
+        read -rp "Vaultwarden server URL (https://...) [Enter to skip]: " VW_SERVER_URL
+    fi
+    if { [ "$INSTALL_RBW" = "1" ] || [ "$INSTALL_BW_EXT" = "1" ]; } && [ -z "$VW_EMAIL" ]; then
+        read -rp "Vaultwarden account email [Enter to skip]: " VW_EMAIL
+    fi
+    if [ -z "$WIFI_SSID" ]; then
+        read -rp "Default Wi-Fi SSID [Enter to skip]: " WIFI_SSID
+    fi
+    if [ -n "$WIFI_SSID" ] && [ -z "$WIFI_PASSWORD" ]; then
+        while :; do
+            read -rsp "Wi-Fi password for '$WIFI_SSID' [Enter for open network]: " WIFI_PASSWORD; echo
+            [ -z "$WIFI_PASSWORD" ] && break
+            read -rsp "Confirm Wi-Fi password: " _wpw2; echo
+            [ "$WIFI_PASSWORD" = "$_wpw2" ] && break
+            echo "  Passwords did not match, try again."
+        done
+        unset _wpw2 2>/dev/null || true
+    fi
+    if [ -n "$WIFI_SSID" ]; then
+        read -rp "Wi-Fi country code [$WIFI_COUNTRY]: " _v; WIFI_COUNTRY="${_v:-$WIFI_COUNTRY}"; unset _v
+    fi
+fi
+
+# Validate the SSH import dir (host-side) and normalise the Vaultwarden URL.
+if [ -n "$SSH_IMPORT_DIR" ]; then
+    SSH_IMPORT_DIR="${SSH_IMPORT_DIR/#\~/$HOME}"          # expand a leading ~/
+    [ -d "$SSH_IMPORT_DIR" ] || die "SSH_IMPORT_DIR is not a directory: $SSH_IMPORT_DIR"
+fi
+if [ -n "$VW_SERVER_URL" ]; then
+    case "$VW_SERVER_URL" in
+        https://*) : ;;
+        http://*)  warn "Vaultwarden URL is http://; the Firefox extension requires https:// and will reject it (the CLI is fine with http)." ;;
+        *)         VW_SERVER_URL="https://$VW_SERVER_URL"; warn "Vaultwarden URL had no scheme; using $VW_SERVER_URL" ;;
+    esac
+fi
+if [ -n "$WIFI_SSID" ] && [ -z "$WIFI_PASSWORD" ]; then
+    warn "Wi-Fi '$WIFI_SSID' will be configured as an OPEN network (no password)."
+fi
+case "$RBW_INSTALL_METHOD" in
+    firstboot|auto|apt|cargo|none) : ;;
+    *) die "RBW_INSTALL_METHOD must be one of: firstboot, auto, apt, cargo, none (got '$RBW_INSTALL_METHOD')" ;;
+esac
+if [ "$INSTALL_RBW" = "1" ] && [ -z "$VW_EMAIL" ]; then
+    warn "No Vaultwarden email given; rbw will need 'rbw config set email <you>' on the Pi before first use."
 fi
 
 if [ "$ENABLE_SSH" = "1" ] && [ -z "$USERNAME" ]; then
@@ -192,18 +350,68 @@ else
     XZ_NAME="$(basename "$REAL_URL")"
     log "Latest image: $XZ_NAME"
 
-    if [ ! -f "$XZ_NAME" ]; then
-        log "Downloading image (~1 GB, slow links may take a while)..."
-        curl -fSL -C - -o "$XZ_NAME" "$REAL_URL"   # -C - resumes a partial file
-    fi
-    log "Fetching + checking sha256..."
-    if curl -fSL -o "${XZ_NAME}.sha256" "${REAL_URL}.sha256"; then
+    # Fetch the checksum FIRST, so we can tell a good cached image from a stale
+    # or truncated one. A previous interrupted run can leave a tiny stub (even
+    # an HTML error page) on disk; without this check, every later run would
+    # skip the download because the file "exists" and then fail the hash. To a
+    # temp file so a failed fetch never clobbers a good checksum.
+    HAVE_SUM=0
+    if curl -fSL -o "${XZ_NAME}.sha256.tmp" "${REAL_URL}.sha256"; then
+        mv "${XZ_NAME}.sha256.tmp" "${XZ_NAME}.sha256"
         EXPECTED="$(awk '{print $1}' "${XZ_NAME}.sha256")"
-        ACTUAL="$(sha256sum "$XZ_NAME" | awk '{print $1}')"
-        [ "$EXPECTED" = "$ACTUAL" ] || die "sha256 mismatch: expected $EXPECTED got $ACTUAL"
-        log "Checksum OK."
+        HAVE_SUM=1
     else
-        warn "Could not fetch checksum; skipping verification."
+        rm -f "${XZ_NAME}.sha256.tmp"
+        warn "Could not fetch checksum; will download without verification."
+    fi
+
+    # Decide whether the on-disk image (if any) is actually usable.
+    NEED_DOWNLOAD=1
+    if [ -f "$XZ_NAME" ]; then
+        if [ "$HAVE_SUM" -eq 1 ]; then
+            log "Found cached $XZ_NAME; verifying against checksum..."
+            ACTUAL="$(sha256sum "$XZ_NAME" | awk '{print $1}')"
+            if [ "$EXPECTED" = "$ACTUAL" ]; then
+                log "Cached image is complete and valid; skipping download."
+                NEED_DOWNLOAD=0
+            else
+                warn "Cached image is stale/incomplete ($(stat -c %s "$XZ_NAME") bytes); re-downloading."
+                rm -f "$XZ_NAME"
+            fi
+        else
+            # No checksum to judge by: a resume is risky (could extend a stub),
+            # so only trust a plausibly-large existing file, else start fresh.
+            _sz="$(stat -c %s "$XZ_NAME" 2>/dev/null || echo 0)"
+            if [ "$_sz" -lt 104857600 ]; then
+                warn "Cached image is only ${_sz} bytes and no checksum to verify; re-downloading."
+                rm -f "$XZ_NAME"
+            else
+                warn "Using cached ${XZ_NAME} (${_sz} bytes) without verification."
+                NEED_DOWNLOAD=0
+            fi
+            unset _sz
+        fi
+    fi
+
+    if [ "$NEED_DOWNLOAD" -eq 1 ]; then
+        log "Downloading image (~1 GB, slow links may take a while)..."
+        # -C - resumes a partial file. Safe here because we only keep a
+        # pre-existing file when it either matched the checksum (and we skip
+        # download entirely) or was large with no checksum; a mismatched or
+        # tiny file was already removed above, so there's no stub to extend.
+        curl -fSL -C - -o "$XZ_NAME" "$REAL_URL" \
+            || { rm -f "$XZ_NAME"; die "Image download failed."; }
+    fi
+
+    # Final verification of whatever we now have on disk.
+    if [ "$HAVE_SUM" -eq 1 ]; then
+        log "Verifying sha256..."
+        ACTUAL="$(sha256sum "$XZ_NAME" | awk '{print $1}')"
+        if [ "$EXPECTED" != "$ACTUAL" ]; then
+            rm -f "$XZ_NAME"
+            die "sha256 mismatch: expected $EXPECTED got $ACTUAL (removed the bad file; just re-run)."
+        fi
+        log "Checksum OK."
     fi
 fi
 
@@ -261,6 +469,8 @@ BOOT=/boot/firmware
 cat <<'MSG'
 This will WIPE the current root filesystem and restore the factory snapshot.
 All changes, installed packages, and data on / will be lost.
+Boot config (config.txt/cmdline.txt) is also reverted, so interfaces you
+enabled later -- I2C, SPI, 1-Wire, serial, overclocks -- go back to stock.
 MSG
 read -rp "Type STOCK to continue: " ans
 [ "$ans" = "STOCK" ] || { echo "Aborted."; exit 1; }
@@ -371,6 +581,30 @@ e2fsck -fy "$ROOTDEV" || true
 resize2fs "$ROOTDEV" || true   # grow restored fs to fill the partition
 sync
 
+# Put back the pristine boot-partition files staged at build time (normally
+# config.txt + cmdline.txt). The boot partition is NOT wiped -- kernel,
+# firmware and this very initramfs live there -- but the files that carry
+# hardware config must go back, or interfaces enabled after imaging (I2C, SPI,
+# 1-Wire, UART, overclocks) survive a "reset to stock" and it isn't stock.
+# `cat` is used deliberately: the initramfs hook already pulls it in, so this
+# needs no extra binaries. /etc/modules and /etc/modprobe.d live on the root
+# filesystem and were already reverted by the restore above.
+_restored=""
+for _f in /rec/boot/*; do
+    [ -f "$_f" ] || continue
+    _b="${_f##*/}"
+    if cat "$_f" > "/rec-boot/$_b" 2>/dev/null; then
+        _restored="$_restored $_b"
+    else
+        log_failure_msg "RECOVERY: could not restore boot file $_b"
+    fi
+done
+if [ -n "$_restored" ]; then
+    sync
+    log_begin_msg "RECOVERY: restored boot files:$_restored"
+    log_end_msg
+fi
+
 rm -f /rec-boot/.restore-stock
 sync
 umount /rec 2>/dev/null || true
@@ -433,8 +667,77 @@ mount --bind /proc "$MNT_ROOT/proc"
 mount --bind /sys  "$MNT_ROOT/sys"
 mount --bind /run  "$MNT_ROOT/run" 2>/dev/null || true
 
+# Stage the SSH key folder into the image so the chroot can drop it into the
+# target user's ~/.ssh once that user exists (the source lives on the host, so
+# it has to be copied in before we chroot).
+if [ -n "$SSH_IMPORT_DIR" ]; then
+    rm -rf "$MNT_ROOT/tmp/.ssh-import"
+    install -d -m 0700 "$MNT_ROOT/tmp/.ssh-import"
+    cp -a "$SSH_IMPORT_DIR/." "$MNT_ROOT/tmp/.ssh-import/" 2>/dev/null || true
+    log "Staged SSH key material from $SSH_IMPORT_DIR"
+fi
+
+# Bake Firefox extensions into the image (build host has reliable internet).
+# For each add-on we download the .xpi HERE, read its real extension ID from the
+# XPI's own manifest.json (the policy key MUST match that ID, or Firefox refuses
+# it), and stage both. The chroot then writes a policy that installs from a
+# local file:// path -- no dependency on the Pi reaching AMO at boot. Anything
+# that fails to download is simply left to the AMO URL as a fallback.
+#
+# We download whenever baking is enabled; if the image turns out to be Lite (no
+# desktop), the chroot just won't write a Firefox policy and the staged files
+# are harmless. Deciding desktop-ness here would need to inspect the rootfs, and
+# a few MB of unused XPIs on a headless image isn't worth that complexity.
+FF_XPI_STAGE="$MNT_ROOT/usr/local/share/firefox-addons"
+rm -rf "$FF_XPI_STAGE"
+: > "$WORKDIR/ff-xpi-map.txt"   # lines: <extension-id>\t<filename>
+if [ "$FF_ADDONS_BAKE" = "1" ] \
+   && { [ "$INSTALL_FF_ADDONS" = "1" ] || [ "$INSTALL_BW_EXT" = "1" ]; }; then
+    # slug<TAB>enabled-flag: uBlock/DarkReader gated on INSTALL_FF_ADDONS,
+    # Bitwarden on INSTALL_BW_EXT.
+    _amo="https://addons.mozilla.org/firefox/downloads/latest"
+    _want=""
+    [ "$INSTALL_FF_ADDONS" = "1" ] && _want="$_want ublock-origin darkreader"
+    [ "$INSTALL_BW_EXT" = "1" ]    && _want="$_want bitwarden-password-manager"
+    if [ -n "$_want" ]; then
+        install -d -m 0755 "$FF_XPI_STAGE"
+        for _slug in $_want; do
+            _xpi="$FF_XPI_STAGE/${_slug}.xpi"
+            if curl -fSL -o "$_xpi" "${_amo}/${_slug}/latest.xpi"; then
+                # Extract the extension's real ID from its manifest.
+                _id="$(unzip -p "$_xpi" manifest.json 2>/dev/null | python3 -c '
+import json,sys
+try: m=json.load(sys.stdin)
+except Exception: sys.exit(1)
+for k in ("browser_specific_settings","applications"):
+    i=(m.get(k) or {}).get("gecko",{}).get("id")
+    if i: print(i); break
+' 2>/dev/null)"
+                if [ -n "$_id" ]; then
+                    printf '%s\t%s\n' "$_id" "${_slug}.xpi" >> "$WORKDIR/ff-xpi-map.txt"
+                    chmod 0644 "$_xpi"
+                    log "Baked Firefox add-on: $_slug ($_id)"
+                else
+                    warn "Could not read ID from $_slug.xpi; will fall back to AMO URL."
+                    rm -f "$_xpi"
+                fi
+            else
+                warn "Failed to download $_slug.xpi; will fall back to AMO URL."
+            fi
+        done
+        # Hand the ID->file map to the chroot.
+        install -d -m 1777 "$MNT_ROOT/tmp"
+        cp "$WORKDIR/ff-xpi-map.txt" "$MNT_ROOT/tmp/.ff-xpi-map.txt" 2>/dev/null || true
+    fi
+    unset _amo _want _slug _xpi _id
+fi
+
 # These are read inside the chroot (chroot inherits the exported environment).
 export USERNAME PASSWORD ENABLE_SSH LOCALE TIMEZONE KEYMAP
+export GIT_USERNAME GIT_EMAIL VW_SERVER_URL VW_EMAIL INSTALL_FF_ADDONS FF_ADDONS_BAKE DARK_THEME
+export INSTALL_RBW INSTALL_BW_EXT RBW_INSTALL_METHOD RBW_PINENTRY RBW_LOCK_TIMEOUT
+export WIFI_SSID WIFI_PASSWORD WIFI_COUNTRY
+export NEED_QEMU
 
 chroot "$MNT_ROOT" /bin/bash -e <<'CHROOT'
 # chroot inherits the caller's PATH, and Arch hosts often omit sbin dirs for
@@ -570,11 +873,301 @@ DESK
     fi
 fi
 
+# --- Provisioning target: the created user, or root if none ----------------
+if [ -n "${USERNAME:-}" ]; then
+    PUSER="$USERNAME"
+    PHOME="$(getent passwd "$USERNAME" | cut -d: -f6)"; PHOME="${PHOME:-/home/$USERNAME}"
+else
+    PUSER="root"; PHOME="/root"
+fi
+
+# git is needed to "pull from github" -- make sure it's installed.
+# git is the point of importing SSH keys, so ensure it regardless.
+command -v git >/dev/null 2>&1 || apt-get install -y --no-install-recommends git >/dev/null 2>&1 || true
+
+# --- Git identity (baked in; survives reset) -------------------------------
+# Make sure the home directory exists first: the chroot runs under `bash -e`,
+# so a redirect into a missing directory would abort the entire build.
+if [ ! -d "$PHOME" ]; then
+    install -d -m 0755 "$PHOME"
+    chown "$PUSER:$PUSER" "$PHOME" 2>/dev/null || true
+fi
+if [ -n "${GIT_USERNAME:-}" ] || [ -n "${GIT_EMAIL:-}" ]; then
+    {
+        echo "[user]"
+        [ -n "${GIT_USERNAME:-}" ] && printf '\tname = %s\n'  "$GIT_USERNAME"
+        [ -n "${GIT_EMAIL:-}" ]    && printf '\temail = %s\n' "$GIT_EMAIL"
+        echo "[init]"
+        printf '\tdefaultBranch = main\n'
+    } > "$PHOME/.gitconfig"
+    chown "$PUSER:$PUSER" "$PHOME/.gitconfig" 2>/dev/null || true
+    echo "Git identity: ${GIT_USERNAME:-<unset>} <${GIT_EMAIL:-unset}>"
+fi
+
+# --- SSH key material import (baked in; survives reset) ---------------------
+# The host copied the chosen folder's contents to /tmp/.ssh-import.
+if [ -d /tmp/.ssh-import ]; then
+    install -d -m 0700 "$PHOME/.ssh"
+    cp -a /tmp/.ssh-import/. "$PHOME/.ssh/" 2>/dev/null || true
+    # Lock down perms: 700 dir(s), 600 everything, 644 for *.pub only.
+    chmod 700 "$PHOME/.ssh"
+    find "$PHOME/.ssh" -mindepth 1 -type d -exec chmod 700 {} + 2>/dev/null || true
+    find "$PHOME/.ssh" -mindepth 1 -type f -exec chmod 600 {} + 2>/dev/null || true
+    find "$PHOME/.ssh" -type f -name '*.pub' -exec chmod 644 {} + 2>/dev/null || true
+    chown -R "$PUSER:$PUSER" "$PHOME/.ssh" 2>/dev/null || true
+    rm -rf /tmp/.ssh-import
+    echo "SSH keys imported into $PHOME/.ssh"
+fi
+
+# --- rbw: the CLI client for Vaultwarden -----------------------------------
+# rbw is an unofficial Rust Bitwarden client. Unlike the official `bw`, it keeps
+# the master key in a background agent (like ssh-agent), so there is no
+# BW_SESSION to pass around -- `rbw get foo` just prompts if it needs to.
+#
+# Packaging reality: rbw entered Debian AFTER trixie froze, so it lives in
+# testing/unstable only. `apt install rbw` therefore fails on a current
+# Raspberry Pi OS. We try apt, then optionally fall back to building it.
+if [ "${INSTALL_RBW:-1}" = "1" ]; then
+    RBW_METHOD="${RBW_INSTALL_METHOD:-firstboot}"
+
+    # pinentry is how rbw asks for the master password; without one it cannot
+    # unlock at all. rbw passes --ttyname, so the curses prompt works over SSH.
+    # These ARE installable at build time (they're in the base apt repo), so we
+    # bake them in regardless of how rbw itself arrives.
+    if ! command -v "${RBW_PINENTRY:-pinentry-curses}" >/dev/null 2>&1; then
+        apt-get install -y --no-install-recommends pinentry-curses >/dev/null 2>&1 || true
+    fi
+    # On a desktop image also offer a graphical prompt the user can switch to.
+    if [ "${IS_DESKTOP:-0}" = "1" ]; then
+        apt-get install -y --no-install-recommends pinentry-gnome3 >/dev/null 2>&1 \
+            || apt-get install -y --no-install-recommends pinentry-gtk2 >/dev/null 2>&1 || true
+    fi
+
+    if ! command -v rbw >/dev/null 2>&1 && [ "$RBW_METHOD" != "none" ]; then
+        RBW_OK=0
+        # --- build-time install attempts (apt / cargo) --------------------
+        if [ "$RBW_METHOD" = "auto" ] || [ "$RBW_METHOD" = "apt" ]; then
+            if apt-get install -y --no-install-recommends rbw >/dev/null 2>&1; then
+                RBW_OK=1
+                echo "rbw installed from apt"
+            fi
+        fi
+        if [ "$RBW_OK" -eq 0 ] && { [ "$RBW_METHOD" = "cargo" ] || \
+             { [ "$RBW_METHOD" = "auto" ] && [ "${NEED_QEMU:-0}" != "1" ]; }; }; then
+            # Building rbw needs a Rust toolchain; upstream requires rustc
+            # >= 1.82, which trixie satisfies. This is SLOW -- and pathological
+            # under qemu, which is why 'auto' only gets here on a native build.
+            echo "rbw not in apt; building from source with cargo (this takes a while)..."
+            apt-get install -y --no-install-recommends cargo rustc pkg-config >/dev/null 2>&1 || true
+            if command -v cargo >/dev/null 2>&1; then
+                if cargo install --locked --root /usr/local rbw >/dev/null 2>&1; then
+                    RBW_OK=1
+                    echo "rbw built and installed to /usr/local/bin"
+                else
+                    echo "WARNING: 'cargo install rbw' failed at build time" >&2
+                fi
+            else
+                echo "WARNING: no cargo available to build rbw" >&2
+            fi
+        fi
+
+        # --- first-boot install unit (the reliable path for cross-builds) --
+        # If we still have no binary, schedule a native install on the Pi. This
+        # runs online, on real arm64 hardware, and is baked into the snapshot so
+        # it also re-runs after a reset-to-stock if rbw ever goes missing. This
+        # fires for method 'firstboot', and as auto's last resort.
+        if [ "$RBW_OK" -eq 0 ] && { [ "$RBW_METHOD" = "firstboot" ] || [ "$RBW_METHOD" = "auto" ]; }; then
+            install -d -m 0755 /usr/local/sbin
+            cat > /usr/local/sbin/install-rbw <<'RBWINSTALL'
+#!/bin/sh
+# Install rbw on first boot: apt first (works if the image is testing-based),
+# then cargo from source. Idempotent -- exits immediately once rbw is present.
+# Runs from a TIMER, after boot completes, so it never blocks reaching a login.
+set -u
+export DEBIAN_FRONTEND=noninteractive
+STAMP=/var/lib/.rbw-installed
+
+command -v rbw >/dev/null 2>&1 && { touch "$STAMP" 2>/dev/null || true; exit 0; }
+
+# On first boot the OS runs its own apt jobs (apt-daily, unattended-upgrades)
+# that hold the dpkg lock. Rather than a fragile fuser loop, ask apt itself to
+# wait for the frontend lock (built in; no extra tools). 'update' can still trip
+# on the lists lock, so it stays non-fatal; the install commands do the waiting.
+APTWAIT="-o DPkg::Lock::Timeout=300"
+
+# shellcheck disable=SC2086
+apt-get $APTWAIT update -qq 2>/dev/null || true
+# shellcheck disable=SC2086
+if apt-get $APTWAIT install -y --no-install-recommends rbw >/dev/null 2>&1 \
+     && command -v rbw >/dev/null 2>&1; then
+    echo "install-rbw: installed rbw from apt"
+    touch "$STAMP" 2>/dev/null || true
+    exit 0
+fi
+
+# Fall back to building from source, natively (fast on the Pi vs. under qemu).
+# shellcheck disable=SC2086
+apt-get $APTWAIT install -y --no-install-recommends cargo rustc pkg-config >/dev/null 2>&1 || true
+if command -v cargo >/dev/null 2>&1; then
+    # Install to /usr/local so it lands on the root filesystem (survives reset).
+    if cargo install --locked --root /usr/local rbw >/dev/null 2>&1; then
+        echo "install-rbw: built rbw from source"
+        touch "$STAMP" 2>/dev/null || true
+        exit 0
+    fi
+fi
+echo "install-rbw: FAILED to install rbw; will retry on next boot" >&2
+exit 1
+RBWINSTALL
+            chmod 0755 /usr/local/sbin/install-rbw
+
+            # A TIMER drives the install, not multi-user.target -- so it runs
+            # AFTER boot finishes and never holds up the login prompt (the old
+            # oneshot-on-multi-user.target design blocked boot for the whole
+            # build; that was the hang). The service is Type=simple + a hard
+            # timeout, so systemd tracks it in the background and kills it if it
+            # ever wedges. The timer re-fires until the stamp file exists.
+            cat > /etc/systemd/system/install-rbw.service <<'RBWUNIT'
+[Unit]
+Description=Install rbw (Bitwarden/Vaultwarden CLI) in the background
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/.rbw-installed
+
+[Service]
+Type=simple
+# Never occupy the boot path and never wedge: hard cap the whole attempt. A
+# source build is minutes on a Pi; 45 min is generous and self-terminating.
+ExecStart=/usr/bin/timeout 2700 /usr/local/sbin/install-rbw
+# Low priority so a source build doesn't fight foreground work.
+Nice=10
+IOSchedulingClass=idle
+RBWUNIT
+
+            cat > /etc/systemd/system/install-rbw.timer <<'RBWTIMER'
+[Unit]
+Description=Install rbw shortly after boot, retry until it succeeds
+# Stop firing once rbw is installed.
+ConditionPathExists=!/var/lib/.rbw-installed
+
+[Timer]
+# First tick a minute after boot (out of the boot path); retry every 10 min if
+# it failed (no network yet, dpkg busy, etc.).
+OnBootSec=1min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+RBWTIMER
+
+            # Enable the TIMER (not the service) so nothing blocks boot.
+            systemctl enable install-rbw.timer >/dev/null 2>&1 || true
+            RBW_OK=1   # a plan is in place; not a failure
+            echo "rbw will be installed by a background timer after first boot (install-rbw.timer)"
+        fi
+
+        if [ "$RBW_OK" -eq 0 ]; then
+            echo "WARNING: rbw was not installed and no first-boot install was scheduled." >&2
+            echo "         Its config is still written, so on the Pi you only need to" >&2
+            echo "         install the binary -- e.g. 'cargo install --locked rbw'." >&2
+        fi
+    fi
+
+    # Write ~/.config/rbw/config.json directly rather than shelling out to
+    # `rbw config set`: that needs a runtime dir for the agent socket, which a
+    # chroot does not have. Writing the file is exactly what rbw itself does,
+    # and it works whether or not the binary made it into the image.
+    # base_url is the plain Vaultwarden URL -- rbw appends /api and /identity.
+    if command -v python3 >/dev/null 2>&1; then
+        install -d -m 0700 "$PHOME/.config" "$PHOME/.config/rbw"
+        python3 - "$PHOME/.config/rbw/config.json" <<'PYRBW'
+import json, os, sys
+out = sys.argv[1]
+email   = os.environ.get("VW_EMAIL", "").strip()
+base    = os.environ.get("VW_SERVER_URL", "").strip().rstrip("/")
+pinentry= os.environ.get("RBW_PINENTRY", "").strip() or "pinentry-curses"
+try:
+    lock = int(os.environ.get("RBW_LOCK_TIMEOUT", "3600"))
+except ValueError:
+    lock = 3600
+if lock <= 0:
+    lock = 3600
+cfg = {
+    "email": email or None,
+    "sso_id": None,
+    "base_url": base or None,
+    "identity_url": None,
+    "ui_url": None,
+    "notifications_url": None,
+    "lock_timeout": lock,
+    "sync_interval": 3600,
+    "pinentry": pinentry,
+    "client_cert_path": None,
+}
+with open(out, "w") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
+PYRBW
+        chmod 600 "$PHOME/.config/rbw/config.json"
+        chown -R "$PUSER:$PUSER" "$PHOME/.config" 2>/dev/null || true
+        echo "rbw configured: server=${VW_SERVER_URL:-<unset>} email=${VW_EMAIL:-<unset>} pinentry=${RBW_PINENTRY:-pinentry-curses}"
+    else
+        echo "WARNING: python3 missing; could not write rbw config" >&2
+    fi
+fi
+
 # Enable SSH inside the image (survives reset).
 if [ "${ENABLE_SSH:-1}" = "1" ]; then
     if ! systemctl enable ssh 2>/dev/null; then
         apt-get install -y openssh-server >/dev/null 2>&1 && systemctl enable ssh || true
     fi
+fi
+
+# --- Default Wi-Fi (baked in; survives reset) ------------------------------
+# Bookworm/Trixie use NetworkManager, so this is a keyfile in
+# /etc/NetworkManager/system-connections. It MUST be 0600 root:root or NM
+# refuses to load it. Wi-Fi also stays rfkill-soft-blocked until the regulatory
+# country is set, so we set that too.
+if [ -n "${WIFI_SSID:-}" ]; then
+    install -d -m 0755 /etc/NetworkManager/system-connections
+    NMFILE=/etc/NetworkManager/system-connections/preconfigured.nmconnection
+    NMUUID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$(date +%s)-0000-4000-8000-000000000000")"
+    {
+        echo "[connection]"
+        echo "id=preconfigured"
+        echo "uuid=$NMUUID"
+        echo "type=wifi"
+        echo "autoconnect=true"
+        echo ""
+        echo "[wifi]"
+        echo "mode=infrastructure"
+        echo "ssid=$WIFI_SSID"
+        echo "hidden=false"
+        echo ""
+        if [ -n "${WIFI_PASSWORD:-}" ]; then
+            echo "[wifi-security]"
+            echo "key-mgmt=wpa-psk"
+            echo "psk=$WIFI_PASSWORD"
+            echo ""
+        fi
+        echo "[ipv4]"
+        echo "method=auto"
+        echo ""
+        echo "[ipv6]"
+        echo "addr-gen-mode=default"
+        echo "method=auto"
+    } > "$NMFILE"
+    chmod 600 "$NMFILE"
+    chown root:root "$NMFILE" 2>/dev/null || true
+
+    # Unblock the radio and set the regulatory domain, else Wi-Fi stays dead.
+    rfkill unblock wifi 2>/dev/null || true
+    if command -v raspi-config >/dev/null 2>&1; then
+        raspi-config nonint do_wifi_country "${WIFI_COUNTRY:-US}" 2>/dev/null || true
+    fi
+    echo "Wi-Fi configured: $WIFI_SSID (country ${WIFI_COUNTRY:-US})"
 fi
 
 # RPi OS's first-boot wizard reads userconf.txt from the boot partition. We
@@ -625,6 +1218,216 @@ if [ "$IS_DESKTOP" = "1" ]; then
     fi
 fi
 
+# --- Firefox enterprise policy: add-ons, Vaultwarden server, bookmarks ------
+# policies.json is the supported way to force-install extensions, preseed the
+# Bitwarden extension's self-hosted server URL (via the 3rdparty key), and pin
+# bookmarks -- all of it lives in /etc, so it survives reset-to-stock.
+#
+# Add-on delivery: if XPIs were baked into the image at build time (see
+# FF_ADDONS_BAKE), the policy installs them from local file:// paths, so nothing
+# is fetched at launch. For any add-on that wasn't baked, the policy falls back
+# to the addons.mozilla.org URL, which Firefox fetches at first launch (and which
+# fails silently on captive/filtered/slow networks -- the reason baking exists).
+if [ "$IS_DESKTOP" = "1" ] && { [ "${INSTALL_FF_ADDONS:-1}" = "1" ] || [ "${INSTALL_BW_EXT:-1}" = "1" ]; }; then
+    if command -v python3 >/dev/null 2>&1; then
+        # Build the JSON with python so quoting/escaping is always valid.
+        POLICY_JSON="$(python3 <<'PYEOF'
+import json, os
+
+addons = os.environ.get("INSTALL_FF_ADDONS", "1") == "1"
+bw      = os.environ.get("INSTALL_BW_EXT", "1") == "1"
+vw_url  = os.environ.get("VW_SERVER_URL", "").strip()
+
+AMO = "https://addons.mozilla.org/firefox/downloads/latest/%s/latest.xpi"
+BW_ID = "{446900e4-71c2-419f-a6a7-df9c091e268b}"
+XPI_DIR = "/usr/local/share/firefox-addons"
+
+# Map of extension-id -> local filename for any .xpi baked in at build time.
+# When present, we install from a file:// path so the Pi never has to reach
+# addons.mozilla.org at launch (which fails on captive/filtered/slow networks).
+baked = {}
+try:
+    with open("/tmp/.ff-xpi-map.txt") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if "\t" in line:
+                _id, _file = line.split("\t", 1)
+                if _id and _file:
+                    baked[_id] = _file
+except FileNotFoundError:
+    pass
+
+# Extensions are installed so they are REMOVABLE (the user can uninstall them
+# and pin an older version when one breaks). Two delivery paths, both of which
+# leave the user in full control:
+#   * baked XPIs  -> installed as Firefox "distribution add-ons" (dropped into
+#                    <firefox>/distribution/extensions/<id>.xpi by the chroot
+#                    below). These install once on first-profile creation, are
+#                    fully user-removable, and are NOT reinstalled after removal.
+#   * not baked   -> listed under the Extensions:Install policy with the AMO URL.
+#                    Install:-listed extensions are also user-removable (unlike
+#                    ExtensionSettings force_installed, which locks them).
+# We deliberately do NOT use ExtensionSettings force_installed anymore -- that
+# was what made the add-ons impossible to remove.
+install_list = []   # AMO URLs for add-ons that were NOT baked in
+def want(ext_id, slug):
+    if ext_id in baked:
+        return          # delivered via distribution/extensions -> removable
+    install_list.append(AMO % slug)
+
+if addons:
+    want("uBlock0@raymondhill.net", "ublock-origin")
+    want("addon@darkreader.org", "darkreader")
+if bw:
+    want(BW_ID, "bitwarden-password-manager")
+
+policies = {
+    # Suppress Firefox's built-in default bookmarks AND smart bookmarks on first
+    # run, so the only bookmarks are the ones defined below (removes the stock
+    # Raspberry Pi / Firefox bookmark set).
+    "NoDefaultBookmarks": True,
+    # "always" = toolbar shown on every page, not just new tabs (the modern
+    # Firefox default is "newtab", which is why this must be set explicitly).
+    # Older Firefox took a boolean here; harmless if ignored, because the
+    # Preferences entry below sets the underlying pref directly as well.
+    "DisplayBookmarksToolbar": "always",
+    "Preferences": {
+        "browser.toolbars.bookmarks.visibility": {
+            "Value": "always",
+            # "default", not "locked", so the user can still hide it later.
+            "Status": "default",
+        }
+    },
+    "DontCheckDefaultBrowser": True,
+    "OverrideFirstRunPage": "",
+    # Placement "toolbar" puts each of these on the bookmarks toolbar itself
+    # (rather than the bookmarks menu), with no enclosing folder.
+    "Bookmarks": [
+        {"Title": "Dashboard", "URL": "http://localhost:3000",       "Placement": "toolbar"},
+        {"Title": "GMail",     "URL": "https://gmail.com",            "Placement": "toolbar"},
+        {"Title": "GitHub",    "URL": "https://github.com",           "Placement": "toolbar"},
+        {"Title": "Claude",    "URL": "https://claude.ai",            "Placement": "toolbar"},
+        {"Title": "Gemini",    "URL": "https://gemini.google.com",    "Placement": "toolbar"},
+        {"Title": "ChatGPT",   "URL": "https://chatgpt.com",          "Placement": "toolbar"},
+    ],
+}
+if install_list:
+    # One-time, user-removable install of any add-on that wasn't baked in.
+    policies["Extensions"] = {"Install": install_list}
+# Preseed the Bitwarden extension's self-hosted (Vaultwarden) server. Only the
+# server URL can be set by policy -- the email + master password are typed once
+# on the Pi at unlock. (Independent of how the extension is installed.)
+if bw and vw_url:
+    policies["3rdparty"] = {"Extensions": {BW_ID: {"environment": {"base": vw_url}}}}
+
+print(json.dumps({"policies": policies}, indent=2))
+PYEOF
+)"
+        if [ -n "$POLICY_JSON" ]; then
+            # Deploy to every location Firefox looks in: distro dirs plus the
+            # 'distribution' dir next to the binary (covers the Mozilla build).
+            FFBIN="$(command -v firefox || command -v firefox-esr || true)"
+            for d in /etc/firefox/policies /etc/firefox-esr/policies; do
+                install -d -m 0755 "$d"
+                printf '%s\n' "$POLICY_JSON" > "$d/policies.json"
+                chmod 0644 "$d/policies.json"
+            done
+            if [ -n "$FFBIN" ]; then
+                FFREAL="$(readlink -f "$FFBIN")"
+                FFDIR="$(dirname "$FFREAL")/distribution"
+                install -d -m 0755 "$FFDIR"
+                printf '%s\n' "$POLICY_JSON" > "$FFDIR/policies.json"
+                chmod 0644 "$FFDIR/policies.json"
+                # Primary delivery for baked add-ons: drop each XPI into Firefox's
+                # own distribution/extensions dir, named <ext-id>.xpi. Firefox
+                # installs these as "distribution add-ons" on first-profile
+                # creation, with NO network -- and, crucially, they are fully
+                # user-removable and are NOT reinstalled after the user removes
+                # them (so you can uninstall and pin an older version). This is
+                # why baked add-ons are intentionally left out of the policy's
+                # Install list above.
+                if [ -s /tmp/.ff-xpi-map.txt ] && [ -d /usr/local/share/firefox-addons ]; then
+                    install -d -m 0755 "$FFDIR/extensions"
+                    while IFS="$(printf '\t')" read -r _eid _efile; do
+                        [ -n "$_eid" ] && [ -f "/usr/local/share/firefox-addons/$_efile" ] || continue
+                        install -m 0644 "/usr/local/share/firefox-addons/$_efile" \
+                            "$FFDIR/extensions/${_eid}.xpi"
+                    done < /tmp/.ff-xpi-map.txt
+                fi
+            fi
+            echo "Firefox policies written (add-ons, bookmarks${VW_SERVER_URL:+, Vaultwarden server})"
+            if [ -s /tmp/.ff-xpi-map.txt ]; then
+                echo "  add-ons baked into image (installed from local files, no network needed):"
+                sed 's/^/    /; s/\t/  ->  /' /tmp/.ff-xpi-map.txt
+            fi
+        else
+            echo "WARNING: failed to build Firefox policies.json" >&2
+        fi
+        rm -f /tmp/.ff-xpi-map.txt
+    else
+        echo "WARNING: python3 not found in chroot; skipping Firefox policies" >&2
+    fi
+fi
+
+# --- System-wide dark theme (desktop images only) --------------------------
+# The blunt, reliable approach: force the dark GTK theme for every GTK app, for
+# every user, via /etc/environment. This sidesteps the per-user Appearance
+# Settings / wayfire config that is awkward to bake in headlessly. Baked into
+# the snapshot, so it survives reset-to-stock.
+if [ "$IS_DESKTOP" = "1" ] && [ "${DARK_THEME:-1}" = "1" ]; then
+    # Undo any old GTK_THEME override -- forcing a foreign theme via the env var
+    # is exactly what broke context menus. We select the theme by NAME instead.
+    if [ -f /etc/environment ]; then
+        sed -i '/^GTK_THEME=/d' /etc/environment
+    fi
+
+    # Prefer PiXnoir (the Pi's native dark theme) when it's present on the image;
+    # fall back to just the prefer-dark hint if it isn't (still menu-safe).
+    if [ -d /usr/share/themes/PiXnoir ]; then
+        _THEME=PiXnoir
+    else
+        _THEME=""
+    fi
+
+    # 1) dconf system default -- the desktop reads
+    #    org.gnome.desktop.interface gtk-theme (this is what Appearance Settings
+    #    sets). A system default keeps it user-overridable later.
+    install -d -m 0755 /etc/dconf/profile /etc/dconf/db/local.d
+    if [ ! -f /etc/dconf/profile/user ] || ! grep -q '^system-db:local' /etc/dconf/profile/user; then
+        printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+    fi
+    {
+        echo '[org/gnome/desktop/interface]'
+        [ -n "$_THEME" ] && echo "gtk-theme='$_THEME'"
+        echo "color-scheme='prefer-dark'"
+    } > /etc/dconf/db/local.d/00-dark-theme
+    dconf update 2>/dev/null || true
+
+    # 2) GTK settings.ini (system-wide) for apps that read it directly rather
+    #    than via gsettings -- theme name + prefer-dark hint.
+    for _g in /etc/gtk-3.0 /etc/gtk-4.0; do
+        install -d -m 0755 "$_g"
+        _s="$_g/settings.ini"
+        [ -f "$_s" ] || printf '[Settings]\n' > "$_s"
+        grep -q '^\[Settings\]' "$_s" || printf '[Settings]\n' >> "$_s"
+        if [ -n "$_THEME" ]; then
+            if grep -q '^gtk-theme-name' "$_s"; then
+                sed -i "s|^gtk-theme-name.*|gtk-theme-name=$_THEME|" "$_s"
+            else
+                sed -i "/^\[Settings\]/a gtk-theme-name=$_THEME" "$_s"
+            fi
+        fi
+        if grep -q '^gtk-application-prefer-dark-theme' "$_s"; then
+            sed -i 's|^gtk-application-prefer-dark-theme.*|gtk-application-prefer-dark-theme=1|' "$_s"
+        else
+            sed -i '/^\[Settings\]/a gtk-application-prefer-dark-theme=1' "$_s"
+        fi
+    done
+    unset _g _s
+    echo "Dark theme: ${_THEME:-prefer-dark} set via dconf + GTK settings (menu-compatible)"
+    unset _THEME
+fi
+
 # Generate SSH host keys once, on first boot. Use `ssh-keygen -A` -- it creates
 # any missing host keys non-interactively and exits. (Do NOT use
 # `dpkg-reconfigure openssh-server` here: it goes through debconf, which can
@@ -657,6 +1460,23 @@ umount "$MNT_ROOT/dev"  2>/dev/null || true
 if [ "$NEED_QEMU" -eq 1 ]; then rm -f "$MNT_ROOT/usr/bin/qemu-aarch64-static" 2>/dev/null || true; fi
 
 # ------------------- 6. snapshot pristine root -> recovery ------------------
+# Stage the pristine boot-partition files BEFORE unmounting p1 -- these are what
+# reset-to-stock puts back so hardware config (I2C/SPI/overlays) reverts too.
+BOOT_STAGE="$WORKDIR/boot-pristine"
+rm -rf "$BOOT_STAGE"; mkdir -p "$BOOT_STAGE"
+if [ -n "$RESTORE_BOOT_FILES" ]; then
+    read -r -a _rbf <<< "$RESTORE_BOOT_FILES"
+    for _f in "${_rbf[@]}"; do
+        if [ -f "$MNT_ROOT/boot/firmware/$_f" ]; then
+            cp -a "$MNT_ROOT/boot/firmware/$_f" "$BOOT_STAGE/$_f"
+            log "Staged pristine boot file: $_f"
+        else
+            warn "RESTORE_BOOT_FILES: '$_f' not present in bootfs; skipping."
+        fi
+    done
+    unset _rbf _f
+fi
+
 log "Unmounting root and zeroing free space for a small snapshot..."
 umount "$MNT_ROOT/boot/firmware"
 umount "$MNT_ROOT"
@@ -667,6 +1487,15 @@ log "Snapshotting root (zstd -${ZSTD_LEVEL})..."
 MNT_REC="$WORKDIR/mnt-rec"
 mkdir -p "$MNT_REC"
 mount "$P3" "$MNT_REC"
+
+# Pristine boot files travel in the recovery partition alongside the snapshot,
+# so the initramfs can put them back during a reset.
+if [ -n "$(ls -A "$BOOT_STAGE" 2>/dev/null)" ]; then
+    mkdir -p "$MNT_REC/boot"
+    cp -a "$BOOT_STAGE/." "$MNT_REC/boot/"
+    sync
+    log "Recovery partition carries pristine: $(ls "$MNT_REC/boot" | tr '\n' ' ')"
+fi
 # -f is REQUIRED: zstd refuses to read a block device ("not a regular file --
 # ignored") without it, and would silently write an empty snapshot.
 zstd -f --check -"${ZSTD_LEVEL}" -T0 -c "$P2" > "$MNT_REC/root.img.zst"
@@ -692,7 +1521,36 @@ echo "  User:     ${USERNAME:-<none created>}"
 echo "  Hostname: ${NEW_HOSTNAME:-raspberrypi (default)}"
 echo "  Locale:   $LOCALE   TZ: $TIMEZONE   Keymap: $KEYMAP"
 echo "  SSH:      $([ "$ENABLE_SSH" = "1" ] && echo enabled || echo disabled)"
+echo "  SSH keys: ${SSH_IMPORT_DIR:-<none imported>}"
+echo "  Git:      ${GIT_USERNAME:-<unset>} <${GIT_EMAIL:-unset}>"
+echo "  Vault:    ${VW_SERVER_URL:-<server not set>}  (account ${VW_EMAIL:-<not set>})"
+echo "            master password is NOT stored anywhere in the image"
+if [ "$INSTALL_RBW" = "1" ]; then
+    echo "  rbw CLI:  configured (pinentry $RBW_PINENTRY, lock timeout ${RBW_LOCK_TIMEOUT}s)"
+    if [ "$RBW_INSTALL_METHOD" = "firstboot" ]; then
+        echo "            binary installs via background timer after boot (survives reset)"
+    else
+        echo "            install method: $RBW_INSTALL_METHOD; config written regardless"
+    fi
+else
+    echo "  rbw CLI:  skipped"
+fi
+echo "  BW addon: $([ "$INSTALL_BW_EXT" = "1" ] && echo "Firefox extension, server preset" || echo "skipped")"
+echo "  Firefox:  $([ "$INSTALL_FF_ADDONS" = "1" ] && echo "uBlock Origin + Dark Reader + bookmarks" || echo "bookmarks only")"
+echo "            add-ons user-removable (distribution add-ons); default Pi bookmarks removed"
+echo "            $([ "$FF_ADDONS_BAKE" = "1" ] && echo "add-ons baked into image (no network needed at boot)" || echo "add-ons fetched from AMO at first launch")"
+echo "  Theme:    $([ "$DARK_THEME" = "1" ] && echo "dark (PiXnoir, via dconf -- menu-compatible)" || echo "stock/light") -- desktop only"
+if [ -n "$WIFI_SSID" ]; then
+    echo "  Wi-Fi:    $WIFI_SSID ($([ -n "$WIFI_PASSWORD" ] && echo "WPA-PSK" || echo "open"), country $WIFI_COUNTRY)"
+else
+    echo "  Wi-Fi:    <none configured>"
+fi
 echo "  Recovery: on-device command  ->  sudo reset-to-stock"
+if [ -n "$RESTORE_BOOT_FILES" ]; then
+    echo "            reverts root + boot files: $RESTORE_BOOT_FILES"
+else
+    echo "            reverts root only (boot partition left untouched)"
+fi
 echo "            (user, hostname and SSH are baked in, so they survive a reset)"
 echo
 echo "  Optional: compress for storage/transfer:"
