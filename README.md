@@ -3,10 +3,18 @@
 Build a Raspberry Pi OS image with a built-in **recovery partition**. A single
 command on the running Pi — `sudo reset-to-stock` — wipes the OS and restores it
 to a pristine, pre-configured state, with no re-flashing and no host machine
-needed. Designed for headless/appliance deployments (e.g. a CM5 sensor node)
-where you want a reliable "factory reset" in the field.
+needed.
+
+**What it is for: a test bench.** The Pi should look like a freshly installed
+Raspberry Pi OS, plus a few conveniences for testing (your user, locale,
+SSH, Wi-Fi, browser setup). You run an installer on it, such as the sensor
+array's `initialize.sh`, check the result, then `reset-to-stock` and do it
+again. **Nothing survives a reset:** databases, services, packages, boot-config
+edits and files on the boot partition all go. The image knows nothing about
+the software being tested; it is never used with real data.
 
 - **`build-recovery-image.sh`** — builds the image.
+- **`tools/verify-image.sh`** — checks a built image before you flash it.
 - **`README.md`** — this file.
 - **`DEVELOPMENT-REPORT.md`** — the issues hit during development and their fixes.
 
@@ -14,13 +22,17 @@ where you want a reliable "factory reset" in the field.
 
 ## What it produces
 
-A `.img` with three partitions:
+A `.img` with three partitions (default sizes):
 
-| Part | Label | Contents | On reset |
-|------|-------|----------|----------|
-| p1 | `bootfs` | firmware, kernel, recovery initramfs | preserved |
-| p2 | `rootfs` | the running OS | **wiped & restored** |
-| p3 | `recovery` | compressed pristine snapshot of the OS | read-only source |
+| Part | Label | Size | Contents | On reset |
+|------|-------|------|----------|----------|
+| p1 | `bootfs` | 512 MiB | firmware, kernel, config.txt, recovery initramfs | **wiped & restored** |
+| p2 | `rootfs` | 16 GiB | the running OS | **wiped & restored** |
+| p3 | `recovery` | 4 GiB | compressed pristine snapshots of p1 and p2 | read-only source |
+
+The image file is about 20.5 GiB, mostly empty space, so it compresses very
+well. The rest of a 64 GB eMMC is left unused. To use more of it, raise
+`ROOT_SIZE_MB`; the image and the flashing time grow to match.
 
 "Stock" = the state of the OS **at build time**: your user, hostname, locale,
 keyboard, SSH, browser — everything baked in by the build. A reset returns the
@@ -64,10 +76,11 @@ sudo ./build-recovery-image.sh
 Non-interactive — pass everything as environment variables (`sudo -E` preserves them):
 ```bash
 sudo -E RPIOS_VARIANT=raspios_arm64 \
-        ROOT_GROW_MB=6144 RECOVERY_SIZE_MB=3072 \
         USERNAME=feedlab PASSWORD='yourpass' NEW_HOSTNAME=sensor-array \
         ./build-recovery-image.sh
 ```
+For the sensor array, keep the hostname `sensor-array`: the logger stamps it
+on every reading as the array's name.
 
 Watch the end of the build for these confirmation lines — if any are missing,
 something didn't apply and you should not flash:
@@ -77,10 +90,16 @@ Keyboard (console): us
 Keyboard (desktop): us seeded (wayfire/labwc/X11)
 Created user: feedlab
 Desktop autologin set to: feedlab (wizard removed)     # desktop variant only
+Boot snapshot written: <size>
 Snapshot written: <size>
 ```
 
-The output image is `rpi-recovery-build/rpios-recovery.img`.
+The output image is `rpi-recovery-build/rpios-recovery.img`. Check it before
+flashing. The check is read-only, prints PASS/FAIL per item and opens its log
+at the end:
+```bash
+sudo tools/verify-image.sh --full
+```
 
 ### 2. Flash
 
@@ -102,9 +121,14 @@ hostname, and settings.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `RPIOS_VARIANT` | `raspios_lite_arm64` | `raspios_arm64` (desktop) or `raspios_full_arm64` |
-| `ROOT_GROW_MB` | `4096` | Extra root space (auto-resize is disabled). Desktop wants ~6144+ |
-| `RECOVERY_SIZE_MB` | `2048` | Recovery partition size. **Must exceed the snapshot** (Lite ~600 MB, desktop ~1.5 GB) |
+| `RPIOS_VARIANT` | `raspios_arm64` | desktop; or `raspios_lite_arm64` / `raspios_full_arm64` |
+| `ROOT_SIZE_MB` | `16384` | Final root partition size (auto-resize is disabled) |
+| `ROOT_GROW_MB` | — | Old style: MiB to *add* to the stock root. Use this or `ROOT_SIZE_MB`, not both |
+| `RECOVERY_SIZE_MB` | `4096` | Recovery partition size. **Must exceed both snapshots** (desktop root ~1.5 GB) |
+| `RESTORE_BOOT_MODE` | `full` | `full`: reset restores all of p1. `files`: only `RESTORE_BOOT_FILES`. `none`: p1 untouched |
+| `SENSORNET_LAN` | `1` | Wired profile that never takes the default route (see below). `0` = stock behaviour |
+| `SENSORNET_IFACE` | `eth0` | Ethernet interface for that profile |
+| `SENSORNET_ADDRESS` | — | Fixed wired address, e.g. `192.168.1.2/24`. Empty = DHCP |
 | `ZSTD_LEVEL` | `15` | Snapshot compression (1–19). Lower = faster build, bigger snapshot |
 | `USERNAME` | *(prompted)* | Account created in the image; survives reset |
 | `PASSWORD` | *(prompted)* | Hashed inside the image |
@@ -150,7 +174,7 @@ ls -l /dev/sda                      # MUST start with 'b' (block device)
 > before the device enumerates, `dd` creates an ~8 GB *file* named `/dev/sda`
 > that shadows the real device forever. See the Development Report.
 
-**3. Flash — always with `nocreat`:**
+**3. Flash — always with `nocreat`** (about 20.5 GiB, so allow 4–7 minutes):
 ```bash
 sudo dd if=rpi-recovery-build/rpios-recovery.img of=/dev/sda \
         bs=4M conv=fsync,nocreat status=progress
@@ -178,7 +202,7 @@ sudo touch /etc/test-canary
 sudo reset-to-stock                 # type STOCK; it reboots and restores
 # after it comes back:
 ls /etc/test-canary                 # should be GONE
-cat /boot/firmware/.recovery-ran    # should exist, with no FAIL: line
+cat /boot/firmware/.recovery-ran    # "restored root + whole boot partition", no FAIL: line
 whoami ; hostname                   # your user + hostname, intact
 ```
 
@@ -186,6 +210,59 @@ whoami ; hostname                   # your user + hostname, intact
 If it's absent, the hook didn't fire; if it has a `FAIL:` line, it ran but
 couldn't resolve a device (the line names which). Both point at
 [troubleshooting](#troubleshooting).
+
+---
+
+## Testing an installer (e.g. the sensor array's `initialize.sh`)
+
+One cycle. Repeat it as often as you like; step 6 makes the next run start
+from stock again.
+
+1. **Start from stock.** Flash, or `sudo reset-to-stock` (type `STOCK`).
+   Confirm `cat /boot/firmware/.recovery-ran` shows no `FAIL:`.
+2. **Confirm the Pi is stock.** Nothing from the software under test should
+   exist yet: no repo, no `/var/lib/sensorarray`, no Grafana or Mosquitto, and
+   no extra I2C lines in `/boot/firmware/config.txt`.
+3. **Install exactly as a new user would.** Clone the repo fresh, then run
+   `control_scripts/initialize.sh`.
+4. **Reboot.** Run the installer a second time if it asks you to; for example,
+   the `i2c` group only exists after the first reboot.
+5. **Check the result.** The services are running, the ports answer (Grafana
+   3000, Mosquitto 1883), and the SQLite database and Grafana's database were
+   created from scratch.
+6. **Reset.** `sudo reset-to-stock` wipes all of it, including the
+   `config.txt` edits and the `config.txt.bak.*` copies on the boot partition.
+
+---
+
+## Wired sensor-net LAN (part of the test environment)
+
+Internet comes over Wi-Fi. Ethernet goes to a router with no internet, where
+the ESP32 nodes publish MQTT to this Pi's broker. By default NetworkManager
+makes Ethernet the default route and uses its DNS, so the Pi loses internet.
+
+With `SENSORNET_LAN=1` (the default), the image carries its own profile,
+`/etc/NetworkManager/system-connections/sensornet-lan.nmconnection` (mode 600,
+root). It sets `never-default=true` and `ignore-auto-dns=true` for IPv4 and
+IPv6. A `conf.d` setting stops NetworkManager creating "Wired connection 1" for
+that port. The profile is on root, so it is in the snapshot and survives a reset.
+
+**This belongs to the test environment, not to the software under test.** It
+exists because this bench has internet on one router (Wi-Fi) and the sensors
+on another with no internet (Ethernet), which a normal deployment does not.
+The software being tested must not change the Pi's networking; this setting
+lives only in the image. Build with `SENSORNET_LAN=0` for stock network
+behaviour.
+
+**Keep the Pi's wired address fixed.** The nodes' `secrets.yaml` holds the
+broker address. Either reserve an address for the Pi's Ethernet MAC address in
+the sensor-net router (`ip link show eth0`, the `link/ether` value, which is
+fixed on a CM5), or build with `SENSORNET_ADDRESS=192.168.1.2/24`. Either way,
+pick an address outside the router's DHCP pool.
+
+**Watch for a subnet clash:** if the Wi-Fi network also uses 192.168.1.x, the
+Pi has two routes to the same addresses and traffic can leave through the wrong
+port. If so, move the sensor-net router to another range.
 
 ---
 
@@ -205,13 +282,23 @@ you cut a new baseline.
 
 ## How it works (short version)
 
-`reset-to-stock` doesn't wipe anything itself — it can't safely overwrite the
-root it's running from. It drops a flag file (`/boot/firmware/.restore-stock`)
-and reboots. On the next boot, a script in the **initramfs** runs *before* root
-is mounted: it verifies the snapshot (`zstd -t`), streams it onto the root
-partition, runs `e2fsck`/`resize2fs`, clears the flag, and continues booting into
-the restored system. If the snapshot fails verification it aborts and keeps the
-current root, so a corrupt snapshot can't brick the box.
+`reset-to-stock` doesn't wipe anything itself, because it can't safely
+overwrite the system it's running from. It drops a flag file
+(`/boot/firmware/.restore-stock`) and reboots. On the next boot, a script in the
+**initramfs** (a small system loaded into memory) runs *before* root is mounted:
+
+1. It checks both snapshots (`zstd -t`) and that the boot snapshot is exactly
+   the size of the boot partition.
+2. It streams the root snapshot onto the root partition and runs
+   `e2fsck`/`resize2fs`.
+3. It streams the boot snapshot onto the boot partition. This is safe because
+   the initramfs is already in memory.
+4. It continues booting into the restored system. The fresh boot partition
+   has no flag file, so the reset doesn't repeat.
+
+If either snapshot fails its check, it aborts before writing anything and
+keeps the current system, so a corrupt snapshot can't brick the box. A power
+cut *during* the few seconds of the boot-partition write would need a re-flash.
 
 Full detail and the reasoning behind each design choice is in
 `DEVELOPMENT-REPORT.md`.
@@ -230,6 +317,9 @@ Full detail and the reasoning behind each design choice is in
 | Build: `useradd`/`update-initramfs: command not found` | `PATH` missing `sbin` in the chroot — fixed in current script. |
 | Build: `zstd: ... not a regular file -- ignored` | Needs `zstd -f` — fixed in current script. |
 | Build: `zerofree: command not found` (Arch) | `paru -S zerofree` (AUR). |
+| Internet drops when Ethernet is plugged in | `nmcli -f NAME,DEVICE connection show --active` should show `sensornet-lan` on `eth0`. If `ip link` names the port differently, rebuild with `SENSORNET_IFACE=<name>`. |
+| `.recovery-ran` says `FAIL: boot snapshot ...` | The boot snapshot was damaged or doesn't match p1; nothing was changed. Re-flash the image. |
+| Build: `SSH_IMPORT_DIR: ... all zero bytes` | That key file is damaged on the build host. Replace it; the build refuses to bake it in. |
 | Build: `umount: target is busy` | Leftover mounts: `sudo umount -l rpi-recovery-build/mnt-root/{run,sys,proc,dev,boot/firmware}; sudo umount -l rpi-recovery-build/mnt-root; sudo losetup -D` |
 
 See `DEVELOPMENT-REPORT.md` for the full account of each of these.

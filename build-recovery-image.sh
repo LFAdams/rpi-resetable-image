@@ -2,17 +2,22 @@
 #
 # build-recovery-image.sh
 #
-# Downloads the latest Raspberry Pi OS (Lite, arm64 by default) and produces a
-# new image with a third "recovery" partition. The recovery partition holds a
-# pristine, compressed snapshot of the root filesystem. A single command on the
-# running system --  `reset-to-stock` -- reboots into the initramfs, restores
-# root from that snapshot, and boots back into a factory-fresh install.
+# Downloads the latest Raspberry Pi OS (desktop, arm64 by default) and produces
+# a new image with a third "recovery" partition. The recovery partition holds
+# pristine, compressed snapshots of the boot and root partitions. A single
+# command on the running system -- `reset-to-stock` -- reboots into the
+# initramfs, restores both from those snapshots, and boots back into a
+# factory-fresh install.
 #
-# Layout of the produced image:
-#   p1  bootfs    FAT32   normal boot + recovery initramfs   (config.txt +
-#                                                          cmdline.txt restored)
-#   p2  rootfs    ext4    the OS (grown by ROOT_GROW_MB)      (restored target)
-#   p3  recovery  ext4    root.img.zst pristine snapshot      (read-only source)
+# PURPOSE: a TEST BENCH. The Pi is meant to look like a freshly installed
+# Raspberry Pi OS (plus a few conveniences for testing), so installers such as
+# the sensor array's initialize.sh can be run, checked, and wiped again as many
+# times as needed. Nothing is kept across a reset -- that is the point.
+#
+# Layout of the produced image (defaults):
+#   p1  bootfs    FAT32   boot + recovery initramfs   512 MiB (restored target)
+#   p2  rootfs    ext4    the OS                      16 GiB  (restored target)
+#   p3  recovery  ext4    root.img.zst + boot.img.zst 4 GiB   (read-only source)
 #
 # Run as root. Best run on a 64-bit Raspberry Pi OS host (arm64): the initramfs
 # chroot is then native and no qemu is needed. It also works on an x86_64 host
@@ -40,29 +45,52 @@ set -euo pipefail
 #   raspios_full_arm64   (desktop + recommended software)
 RPIOS_VARIANT="${RPIOS_VARIANT:-raspios_arm64}"
 
-# Megabytes to add to the root partition (auto-resize is disabled, so this is
-# the usable headroom the OS gets). 4096 -> roughly a 6-7 GB root for Lite.
-ROOT_GROW_MB="${ROOT_GROW_MB:-4096}"
+# Size of the root (OS) partition. Auto-resize is disabled (it would grow root
+# over the recovery partition), so root is set to a fixed size here.
+#   ROOT_SIZE_MB  -- the root partition's final size in MiB. Default 16384
+#                    (16 GiB): a desktop install plus Grafana, Mosquitto and
+#                    the Python libraries uses about 9 GB. Bigger is fine, but
+#                    the image file (and flashing time) grows with it.
+#   ROOT_GROW_MB  -- OLD style: MiB to ADD to the stock root. Still accepted,
+#                    but give one or the other, not both.
+ROOT_SIZE_MB="${ROOT_SIZE_MB:-}"
+ROOT_GROW_MB="${ROOT_GROW_MB:-}"
+if [ -n "$ROOT_SIZE_MB" ] && [ -n "$ROOT_GROW_MB" ]; then
+    echo "Set ROOT_SIZE_MB or ROOT_GROW_MB, not both." >&2; exit 1
+fi
+[ -z "$ROOT_SIZE_MB" ] && [ -z "$ROOT_GROW_MB" ] && ROOT_SIZE_MB=16384
 
-# Size of the recovery partition. Must comfortably hold the compressed root
-# snapshot (Lite compresses to well under 1 GB). 2048 is a safe default.
-RECOVERY_SIZE_MB="${RECOVERY_SIZE_MB:-2048}"
+# Size of the recovery partition. Must comfortably hold both compressed
+# snapshots (desktop root ~1.5 GB, boot well under 100 MB).
+RECOVERY_SIZE_MB="${RECOVERY_SIZE_MB:-4096}"
+
+# Wired sensor-net LAN -- a feature of THIS TEST ENVIRONMENT, not of any
+# software being tested (see README). 1 -> the Ethernet port gets a profile
+# that never becomes the default route and never supplies DNS, so the Pi keeps
+# its internet on Wi-Fi while talking to the sensors over the no-internet
+# router on Ethernet. 0 -> stock NetworkManager behaviour.
+SENSORNET_LAN="${SENSORNET_LAN:-1}"
+SENSORNET_IFACE="${SENSORNET_IFACE:-eth0}"
+# Optional fixed wired address, e.g. 192.168.1.2/24. Empty (default) = DHCP
+# from the sensor-net router (set a reservation there -- see README).
+SENSORNET_ADDRESS="${SENSORNET_ADDRESS:-}"
 
 # zstd compression level for the snapshot (1-19). Higher = smaller + slower.
 ZSTD_LEVEL="${ZSTD_LEVEL:-15}"
 
-# Files on the BOOT partition (p1) that reset-to-stock puts back.
-#
-# p1 is deliberately never wiped -- it holds the initramfs we are booting from,
-# the kernel and the GPU firmware. But hardware interfaces are configured in
-# /boot/firmware/config.txt (dtparam=i2c_arm=on, dtparam=spi=on, dtoverlay=...,
-# overclocks), so leaving p1 completely untouched means `reset-to-stock` returns
-# a "factory" root while I2C/SPI/1-Wire/UART stay enabled. Restoring just these
-# text files fixes that without touching the boot machinery.
-#
-# Space-separated, relative to the boot partition root. Set to "" to keep the
-# old behaviour of leaving the boot partition entirely alone. (No colon in the
-# expansion below: an explicitly empty value must mean "disabled", not "unset".)
+# How reset-to-stock treats the BOOT partition (p1).
+#   full  -- (default) restore ALL of p1 from a snapshot taken at build time,
+#            exactly like root. Needed for a true "stock" reset: installers edit
+#            config.txt and leave files there (initialize.sh writes
+#            config.txt.bak.<date> copies), and a kernel update writes a new
+#            kernel + initramfs to p1 that would no longer match the restored
+#            root's kernel modules. The reset runs from the initramfs already
+#            in memory, so rewriting p1 underneath it is safe. (A power cut
+#            DURING the few seconds of that write would need a re-flash.)
+#   files -- older behaviour: put back only the files in RESTORE_BOOT_FILES.
+#   none  -- leave p1 completely alone.
+RESTORE_BOOT_MODE="${RESTORE_BOOT_MODE:-full}"
+# For RESTORE_BOOT_MODE=files only: space-separated, relative to p1's root.
 RESTORE_BOOT_FILES="${RESTORE_BOOT_FILES-config.txt cmdline.txt}"
 
 # Account + hostname baked into the IMAGE (and therefore into the recovery
@@ -204,8 +232,13 @@ cleanup() {
 trap cleanup EXIT
 
 [ "$(id -u)" -eq 0 ] || die "Run as root (needs losetup, mount, chroot)."
+case "$RESTORE_BOOT_MODE" in
+    full|files|none) : ;;
+    *) die "RESTORE_BOOT_MODE must be full, files or none (got '$RESTORE_BOOT_MODE')" ;;
+esac
+[ "$RESTORE_BOOT_MODE" = files ] || RESTORE_BOOT_FILES=""
 
-for t in curl xz zstd parted mkfs.ext4 e2fsck resize2fs zerofree losetup blkid; do
+for t in curl xz zstd parted mkfs.ext4 e2fsck resize2fs zerofree losetup blkid blockdev sha256sum; do
     command -v "$t" >/dev/null 2>&1 || die "Missing required tool: $t"
 done
 # Baking Firefox add-ons in needs unzip + python3 on the BUILD host to read each
@@ -304,6 +337,28 @@ fi
 if [ -n "$SSH_IMPORT_DIR" ]; then
     SSH_IMPORT_DIR="${SSH_IMPORT_DIR/#\~/$HOME}"          # expand a leading ~/
     [ -d "$SSH_IMPORT_DIR" ] || die "SSH_IMPORT_DIR is not a directory: $SSH_IMPORT_DIR"
+    # Check every file BEFORE baking it in. A key that is zero-filled or
+    # unreadable here would be copied into the snapshot and come back after
+    # every reset-to-stock, so refuse to build with one.
+    while IFS= read -r -d '' _k; do
+        if [ ! -s "$_k" ]; then
+            warn "SSH_IMPORT_DIR: $_k is empty."
+            continue
+        fi
+        if [ -z "$(tr -d '\000' < "$_k" | head -c 1)" ]; then
+            die "SSH_IMPORT_DIR: $_k is all zero bytes (a damaged key). Replace it before building."
+        fi
+        if grep -q 'PRIVATE KEY-----' "$_k" && command -v ssh-keygen >/dev/null 2>&1; then
+            if ! ssh-keygen -l -f "$_k" </dev/null >/dev/null 2>&1; then
+                if grep -q 'ENCRYPTED' "$_k"; then
+                    warn "SSH_IMPORT_DIR: $_k is passphrase-protected (old PEM format); cannot check it."
+                else
+                    die "SSH_IMPORT_DIR: $_k looks like a private key but ssh-keygen cannot read it."
+                fi
+            fi
+        fi
+    done < <(find "$SSH_IMPORT_DIR" -type f -print0)
+    unset _k
 fi
 if [ -n "$VW_SERVER_URL" ]; then
     case "$VW_SERVER_URL" in
@@ -425,8 +480,17 @@ p2_end_mib="$(parted -sm "$OUTPUT" unit MiB print \
     | awk -F: '$1=="2"{gsub(/MiB/,"",$3); print int($3)}')"
 [ -n "$p2_end_mib" ] || die "Could not read partition 2 geometry."
 
-new_p2_end=$(( p2_end_mib + ROOT_GROW_MB ))
+p2_start_mib="$(parted -sm "$OUTPUT" unit MiB print \
+    | awk -F: '$1=="2"{gsub(/MiB/,"",$2); print int($2)}')"
+if [ -n "$ROOT_SIZE_MB" ]; then
+    new_p2_end=$(( p2_start_mib + ROOT_SIZE_MB ))
+    [ "$new_p2_end" -ge "$p2_end_mib" ] \
+        || die "ROOT_SIZE_MB=$ROOT_SIZE_MB is smaller than the stock root ($(( p2_end_mib - p2_start_mib )) MiB)."
+else
+    new_p2_end=$(( p2_end_mib + ROOT_GROW_MB ))
+fi
 new_p3_end=$(( new_p2_end + RECOVERY_SIZE_MB ))
+log "Layout: root $(( new_p2_end - p2_start_mib )) MiB, recovery ${RECOVERY_SIZE_MB} MiB, image $(( new_p3_end + 8 )) MiB"
 
 log "Growing image file to $(( new_p3_end + 8 )) MiB ..."
 truncate -s "$(( (new_p3_end + 8) * 1024 * 1024 ))" "$OUTPUT"
@@ -467,10 +531,11 @@ set -euo pipefail
 BOOT=/boot/firmware
 [ -d "$BOOT" ] || BOOT=/boot
 cat <<'MSG'
-This will WIPE the current root filesystem and restore the factory snapshot.
-All changes, installed packages, and data on / will be lost.
-Boot config (config.txt/cmdline.txt) is also reverted, so interfaces you
-enabled later -- I2C, SPI, 1-Wire, serial, overclocks -- go back to stock.
+This will WIPE the current system and restore the factory snapshot.
+All changes, installed packages, services and data on / will be lost.
+The boot partition is reverted too (config.txt, cmdline.txt, kernel), so
+interfaces you enabled later -- I2C, SPI, 1-Wire, serial, overclocks --
+go back to stock.
 MSG
 read -rp "Type STOCK to continue: " ans
 [ "$ans" = "STOCK" ] || { echo "Aborted."; exit 1; }
@@ -560,17 +625,31 @@ if [ ! -f /rec/root.img.zst ]; then
     exit 0
 fi
 
-# Verify the snapshot BEFORE touching root. A corrupt snapshot must never be
-# streamed over a working root filesystem. On failure we clear the flag and let
-# the existing (old) root boot -- reset failed loudly, but the box still works.
-log_begin_msg "RECOVERY: verifying snapshot integrity"
-if ! zstd -t /rec/root.img.zst >/dev/null 2>&1; then
-    log_failure_msg "RECOVERY: snapshot FAILED integrity check -- aborting, keeping current root"
+# Verify the snapshots BEFORE touching anything. A corrupt snapshot must never
+# be streamed over a working partition. On failure we clear the flag and let
+# the existing (old) system boot -- reset failed loudly, but the box still works.
+_fail_keep() {
+    log_failure_msg "RECOVERY: $1 -- aborting, keeping current system"
+    echo "FAIL: $1" >> /rec-boot/.recovery-ran 2>/dev/null || true
     rm -f /rec-boot/.restore-stock
     sync
     umount /rec 2>/dev/null || true
     umount /rec-boot 2>/dev/null || true
     exit 0
+}
+log_begin_msg "RECOVERY: verifying snapshot integrity"
+zstd -t /rec/root.img.zst >/dev/null 2>&1 || _fail_keep "root snapshot FAILED integrity check"
+
+# Whole-boot-partition snapshot (RESTORE_BOOT_MODE=full). Check it too, and
+# check it is exactly the size of this boot partition, before touching root.
+BOOT_FULL=0
+if [ -f /rec/boot.img.zst ]; then
+    zstd -t /rec/boot.img.zst >/dev/null 2>&1 || _fail_keep "boot snapshot FAILED integrity check"
+    _want="$(cat /rec/boot.img.size 2>/dev/null)"
+    _have="$(( $(cat "/sys/class/block/${BOOTDEV##*/}/size" 2>/dev/null || echo 0) * 512 ))"
+    [ -n "$_want" ] && [ "$_want" = "$_have" ] \
+        || _fail_keep "boot snapshot size [$_want] does not match boot partition [$_have]"
+    BOOT_FULL=1
 fi
 log_end_msg
 
@@ -581,32 +660,47 @@ e2fsck -fy "$ROOTDEV" || true
 resize2fs "$ROOTDEV" || true   # grow restored fs to fill the partition
 sync
 
-# Put back the pristine boot-partition files staged at build time (normally
-# config.txt + cmdline.txt). The boot partition is NOT wiped -- kernel,
-# firmware and this very initramfs live there -- but the files that carry
-# hardware config must go back, or interfaces enabled after imaging (I2C, SPI,
-# 1-Wire, UART, overclocks) survive a "reset to stock" and it isn't stock.
-# `cat` is used deliberately: the initramfs hook already pulls it in, so this
-# needs no extra binaries. /etc/modules and /etc/modprobe.d live on the root
-# filesystem and were already reverted by the restore above.
-_restored=""
-for _f in /rec/boot/*; do
-    [ -f "$_f" ] || continue
-    _b="${_f##*/}"
-    if cat "$_f" > "/rec-boot/$_b" 2>/dev/null; then
-        _restored="$_restored $_b"
-    else
-        log_failure_msg "RECOVERY: could not restore boot file $_b"
-    fi
-done
-if [ -n "$_restored" ]; then
+if [ "$BOOT_FULL" = 1 ]; then
+    # Put back the WHOLE boot partition: config.txt, cmdline.txt, kernel,
+    # firmware, overlays, initramfs -- and drop anything added since (e.g.
+    # config.txt.bak.* copies, a newer kernel that would not match the restored
+    # root's modules). We are running from the initramfs already in memory, so
+    # overwriting p1 is safe; it takes a few seconds.
+    log_begin_msg "RECOVERY: restoring boot partition"
+    umount /rec-boot 2>/dev/null || true
+    zstd -dc /rec/boot.img.zst > "$BOOTDEV"
     sync
-    log_begin_msg "RECOVERY: restored boot files:$_restored"
     log_end_msg
+    # The fresh boot partition has no flag file, so the reset will not repeat.
+    if mount -t vfat -o rw "$BOOTDEV" /rec-boot 2>/dev/null; then
+        echo "zz-recovery ran: $(cat /proc/uptime 2>/dev/null) -- restored root + whole boot partition" \
+            > /rec-boot/.recovery-ran 2>/dev/null || true
+        rm -f /rec-boot/.restore-stock
+        sync
+    fi
+else
+    # RESTORE_BOOT_MODE=files: put back only the pristine boot files staged at
+    # build time (normally config.txt + cmdline.txt). `cat` is used
+    # deliberately: the initramfs hook already pulls it in, so this needs no
+    # extra binaries.
+    _restored=""
+    for _f in /rec/boot/*; do
+        [ -f "$_f" ] || continue
+        _b="${_f##*/}"
+        if cat "$_f" > "/rec-boot/$_b" 2>/dev/null; then
+            _restored="$_restored $_b"
+        else
+            log_failure_msg "RECOVERY: could not restore boot file $_b"
+        fi
+    done
+    if [ -n "$_restored" ]; then
+        sync
+        log_begin_msg "RECOVERY: restored boot files:$_restored"
+        log_end_msg
+    fi
+    rm -f /rec-boot/.restore-stock
+    sync
 fi
-
-rm -f /rec-boot/.restore-stock
-sync
 umount /rec 2>/dev/null || true
 umount /rec-boot 2>/dev/null || true
 log_end_msg
@@ -657,6 +751,67 @@ if [ -n "$NEW_HOSTNAME" ]; then
     fi
 fi
 
+# 5e2. Wired sensor-net LAN (SENSORNET_LAN=1). Part of recreating the TEST
+#      ENVIRONMENT: internet over Wi-Fi, sensors over an Ethernet router with no
+#      internet. Without this, NetworkManager makes Ethernet the default route
+#      and DNS source and the Pi loses internet. It belongs to the OS image, not
+#      to the software under test -- that software must not change the Pi's
+#      networking. This profile is a file on root, so it is in the snapshot and
+#      survives reset-to-stock -- unlike the runtime-created "Wired connection 1".
+if [ "$SENSORNET_LAN" = "1" ]; then
+    if [ -d "$MNT_ROOT/etc/NetworkManager" ]; then
+        log "Adding wired sensor-net profile ($SENSORNET_IFACE, never the default route)..."
+        install -d -m 0755 "$MNT_ROOT/etc/NetworkManager/system-connections" \
+                           "$MNT_ROOT/etc/NetworkManager/conf.d"
+        _nm="$MNT_ROOT/etc/NetworkManager/system-connections/sensornet-lan.nmconnection"
+        _uuid="$(cat /proc/sys/kernel/random/uuid)"
+        if [ -n "$SENSORNET_ADDRESS" ]; then
+            _v4="method=manual
+address1=$SENSORNET_ADDRESS"
+        else
+            _v4="method=auto"
+        fi
+        cat > "$_nm" <<NMC
+# Wired link to the sensor-net router (no internet there). Image build.
+# never-default: never route internet traffic this way.
+# ignore-auto-dns: never use that router's DNS.
+[connection]
+id=sensornet-lan
+uuid=$_uuid
+type=ethernet
+interface-name=$SENSORNET_IFACE
+autoconnect=true
+autoconnect-priority=10
+
+[ethernet]
+
+[ipv4]
+$_v4
+never-default=true
+ignore-auto-dns=true
+may-fail=true
+
+[ipv6]
+method=auto
+addr-gen-mode=default
+never-default=true
+ignore-auto-dns=true
+may-fail=true
+NMC
+        chmod 0600 "$_nm"; chown root:root "$_nm"
+        # Stop NetworkManager inventing "Wired connection 1" for this port.
+        cat > "$MNT_ROOT/etc/NetworkManager/conf.d/90-sensornet-no-auto-default.conf" <<NMCONF
+# Image build: $SENSORNET_IFACE uses the sensornet-lan profile only.
+[main]
+no-auto-default=interface-name:$SENSORNET_IFACE
+NMCONF
+        chmod 0644 "$MNT_ROOT/etc/NetworkManager/conf.d/90-sensornet-no-auto-default.conf"
+        unset _nm _uuid _v4
+    else
+        warn "No /etc/NetworkManager in the image; sensor-net profile skipped."
+    fi
+fi
+
 # 5f. Preinstall tooling + generate the initramfs inside the target rootfs.
 log "Preinstalling tools, provisioning user, building initramfs (chroot)..."
 if [ "$NEED_QEMU" -eq 1 ]; then
@@ -673,7 +828,8 @@ mount --bind /run  "$MNT_ROOT/run" 2>/dev/null || true
 if [ -n "$SSH_IMPORT_DIR" ]; then
     rm -rf "$MNT_ROOT/tmp/.ssh-import"
     install -d -m 0700 "$MNT_ROOT/tmp/.ssh-import"
-    cp -a "$SSH_IMPORT_DIR/." "$MNT_ROOT/tmp/.ssh-import/" 2>/dev/null || true
+    cp -a "$SSH_IMPORT_DIR/." "$MNT_ROOT/tmp/.ssh-import/" \
+        || die "Could not copy $SSH_IMPORT_DIR into the image."
     log "Staged SSH key material from $SSH_IMPORT_DIR"
 fi
 
@@ -751,6 +907,14 @@ if command -v apt-get >/dev/null 2>&1; then
     apt-get install -y --no-install-recommends initramfs-tools zstd busybox || true
 fi
 KVER="$(ls /lib/modules 2>/dev/null | sort -V | tail -1)"
+
+# Is this a desktop image? (Trixie desktop uses wayfire/labwc, so an lxsession
+# check alone would miss it.) Decided early: the rbw section below needs it.
+IS_DESKTOP=0
+if dpkg -s raspberrypi-ui-mods >/dev/null 2>&1 || [ -d /etc/lightdm ] \
+   || command -v wayfire >/dev/null 2>&1 || [ -d /etc/xdg/lxsession ]; then
+    IS_DESKTOP=1
+fi
 command -v update-initramfs >/dev/null 2>&1 \
     || { echo "FATAL: update-initramfs not found in chroot (PATH/initramfs-tools problem)" >&2; exit 1; }
 
@@ -908,7 +1072,8 @@ fi
 # The host copied the chosen folder's contents to /tmp/.ssh-import.
 if [ -d /tmp/.ssh-import ]; then
     install -d -m 0700 "$PHOME/.ssh"
-    cp -a /tmp/.ssh-import/. "$PHOME/.ssh/" 2>/dev/null || true
+    cp -a /tmp/.ssh-import/. "$PHOME/.ssh/" \
+        || { echo "FATAL: could not copy SSH keys into $PHOME/.ssh" >&2; exit 1; }
     # Lock down perms: 700 dir(s), 600 everything, 644 for *.pub only.
     chmod 700 "$PHOME/.ssh"
     find "$PHOME/.ssh" -mindepth 1 -type d -exec chmod 700 {} + 2>/dev/null || true
@@ -958,9 +1123,11 @@ if [ "${INSTALL_RBW:-1}" = "1" ]; then
             # >= 1.82, which trixie satisfies. This is SLOW -- and pathological
             # under qemu, which is why 'auto' only gets here on a native build.
             echo "rbw not in apt; building from source with cargo (this takes a while)..."
+            _had_cargo=0; command -v cargo >/dev/null 2>&1 && _had_cargo=1
             apt-get install -y --no-install-recommends cargo rustc pkg-config >/dev/null 2>&1 || true
             if command -v cargo >/dev/null 2>&1; then
-                if cargo install --locked --root /usr/local rbw >/dev/null 2>&1; then
+                # Build cache in a throw-away folder, not /root/.cargo.
+                if CARGO_HOME=/var/tmp/rbw-cargo cargo install --locked --root /usr/local rbw >/dev/null 2>&1; then
                     RBW_OK=1
                     echo "rbw built and installed to /usr/local/bin"
                 else
@@ -968,6 +1135,13 @@ if [ "${INSTALL_RBW:-1}" = "1" ]; then
                 fi
             else
                 echo "WARNING: no cargo available to build rbw" >&2
+            fi
+            rm -rf /var/tmp/rbw-cargo
+            # The Rust toolchain is only needed to build rbw; remove it again
+            # so the image stays close to stock.
+            if [ "$_had_cargo" = 0 ]; then
+                apt-get purge -y cargo rustc >/dev/null 2>&1 || true
+                apt-get autoremove -y --purge >/dev/null 2>&1 || true
             fi
         fi
 
@@ -1006,16 +1180,33 @@ if apt-get $APTWAIT install -y --no-install-recommends rbw >/dev/null 2>&1 \
 fi
 
 # Fall back to building from source, natively (fast on the Pi vs. under qemu).
+# The Rust toolchain (~1 GB) and the build cache are only needed for this one
+# build, so both are removed afterwards -- they used to stay behind in /usr and
+# /root/.cargo, making the test Pi less like a stock one (and fuller).
+HAD_CARGO=0; command -v cargo >/dev/null 2>&1 && HAD_CARGO=1
+export CARGO_HOME=/var/tmp/install-rbw-cargo
+tidy() {
+    rm -rf "$CARGO_HOME"
+    if [ "$HAD_CARGO" = 0 ]; then
+        # shellcheck disable=SC2086
+        apt-get $APTWAIT purge -y cargo rustc >/dev/null 2>&1 || true
+        # shellcheck disable=SC2086
+        apt-get $APTWAIT autoremove -y --purge >/dev/null 2>&1 || true
+    fi
+    apt-get clean >/dev/null 2>&1 || true
+}
 # shellcheck disable=SC2086
 apt-get $APTWAIT install -y --no-install-recommends cargo rustc pkg-config >/dev/null 2>&1 || true
 if command -v cargo >/dev/null 2>&1; then
-    # Install to /usr/local so it lands on the root filesystem (survives reset).
+    # Install to /usr/local so it lands on the root filesystem.
     if cargo install --locked --root /usr/local rbw >/dev/null 2>&1; then
         echo "install-rbw: built rbw from source"
         touch "$STAMP" 2>/dev/null || true
+        tidy
         exit 0
     fi
 fi
+tidy
 echo "install-rbw: FAILED to install rbw; will retry on next boot" >&2
 exit 1
 RBWINSTALL
@@ -1174,14 +1365,6 @@ fi
 # create the user in the chroot instead (so it survives reset-to-stock), so this
 # service has nothing to do and fails noisily on every boot. Turn it off.
 systemctl disable userconfig.service 2>/dev/null || true
-
-# Is this a desktop image? (Trixie desktop uses wayfire/labwc, so an lxsession
-# check alone would miss it.)
-IS_DESKTOP=0
-if dpkg -s raspberrypi-ui-mods >/dev/null 2>&1 || [ -d /etc/lightdm ] \
-   || command -v wayfire >/dev/null 2>&1 || [ -d /etc/xdg/lxsession ]; then
-    IS_DESKTOP=1
-fi
 
 # --- Desktop first-boot wizard (piwiz) ---
 # A stock desktop image has NO user and autologins into the throwaway
@@ -1451,6 +1634,9 @@ systemctl enable regen-ssh-hostkeys.service || true
 # Ship the image WITH host keys already present, so the unit is a no-op on a
 # healthy boot and SSH is never gated on key generation.
 ssh-keygen -A >/dev/null 2>&1 || true
+
+# Empty the package download cache, as a stock image ships it.
+apt-get clean >/dev/null 2>&1 || true
 CHROOT
 
 umount "$MNT_ROOT/run"  2>/dev/null || true
@@ -1458,6 +1644,22 @@ umount "$MNT_ROOT/sys"  2>/dev/null || true
 umount "$MNT_ROOT/proc" 2>/dev/null || true
 umount "$MNT_ROOT/dev"  2>/dev/null || true
 if [ "$NEED_QEMU" -eq 1 ]; then rm -f "$MNT_ROOT/usr/bin/qemu-aarch64-static" 2>/dev/null || true; fi
+
+# Prove the SSH keys in the image are byte-for-byte what was supplied (a
+# damaged key in the snapshot would come back after every reset).
+if [ -n "$SSH_IMPORT_DIR" ]; then
+    if [ -n "$USERNAME" ]; then
+        _sshdst="$MNT_ROOT$(awk -F: -v u="$USERNAME" '$1==u{print $6}' "$MNT_ROOT/etc/passwd")/.ssh"
+    else
+        _sshdst="$MNT_ROOT/root/.ssh"
+    fi
+    sync
+    ( cd "$SSH_IMPORT_DIR" && find . -type f -exec sha256sum {} + ) \
+        | ( cd "$_sshdst" && sha256sum -c --quiet ) \
+        || die "SSH keys in the image do not match $SSH_IMPORT_DIR."
+    log "SSH keys verified in image: $(find "$SSH_IMPORT_DIR" -type f | wc -l) file(s) match."
+    unset _sshdst
+fi
 
 # ------------------- 6. snapshot pristine root -> recovery ------------------
 # Stage the pristine boot-partition files BEFORE unmounting p1 -- these are what
@@ -1482,6 +1684,9 @@ umount "$MNT_ROOT/boot/firmware"
 umount "$MNT_ROOT"
 e2fsck -fy "$P2" || true
 zerofree "$P2"
+if command -v fsck.vfat >/dev/null 2>&1; then
+    fsck.vfat -a "$P1" >/dev/null 2>&1 || true   # tidy the FAT before snapshotting it
+fi
 
 log "Snapshotting root (zstd -${ZSTD_LEVEL})..."
 MNT_REC="$WORKDIR/mnt-rec"
@@ -1500,6 +1705,20 @@ fi
 # ignored") without it, and would silently write an empty snapshot.
 zstd -f --check -"${ZSTD_LEVEL}" -T0 -c "$P2" > "$MNT_REC/root.img.zst"
 sync
+
+# Whole boot partition (RESTORE_BOOT_MODE=full), taken now that it is
+# unmounted and final. Its exact size is stored next to it; the reset refuses
+# to write it onto a boot partition of any other size.
+if [ "$RESTORE_BOOT_MODE" = full ]; then
+    log "Snapshotting boot partition (p1)..."
+    zstd -f --check -"${ZSTD_LEVEL}" -T0 -c "$P1" > "$MNT_REC/boot.img.zst"
+    blockdev --getsize64 "$P1" > "$MNT_REC/boot.img.size"
+    sync
+    zstd -t "$MNT_REC/boot.img.zst" || die "Boot snapshot failed its own integrity check."
+    [ "$(zstd -dc "$MNT_REC/boot.img.zst" | wc -c)" = "$(cat "$MNT_REC/boot.img.size")" ] \
+        || die "Boot snapshot size does not match the boot partition."
+    log "Boot snapshot written: $(du -h "$MNT_REC/boot.img.zst" | awk '{print $1}')"
+fi
 
 # A truncated/empty snapshot means recovery is dead on arrival -- fail loudly.
 SNAP_BYTES="$(stat -c %s "$MNT_REC/root.img.zst")"
@@ -1545,12 +1764,15 @@ if [ -n "$WIFI_SSID" ]; then
 else
     echo "  Wi-Fi:    <none configured>"
 fi
-echo "  Recovery: on-device command  ->  sudo reset-to-stock"
-if [ -n "$RESTORE_BOOT_FILES" ]; then
-    echo "            reverts root + boot files: $RESTORE_BOOT_FILES"
-else
-    echo "            reverts root only (boot partition left untouched)"
+if [ "$SENSORNET_LAN" = "1" ]; then
+    echo "  Wired:    sensornet-lan on $SENSORNET_IFACE (${SENSORNET_ADDRESS:-DHCP}), never default route, no DNS"
 fi
+echo "  Recovery: on-device command  ->  sudo reset-to-stock"
+case "$RESTORE_BOOT_MODE" in
+    full)  echo "            reverts root + the WHOLE boot partition" ;;
+    files) echo "            reverts root + boot files: ${RESTORE_BOOT_FILES:-<none>}" ;;
+    none)  echo "            reverts root only (boot partition left untouched)" ;;
+esac
 echo "            (user, hostname and SSH are baked in, so they survive a reset)"
 echo
 echo "  Optional: compress for storage/transfer:"

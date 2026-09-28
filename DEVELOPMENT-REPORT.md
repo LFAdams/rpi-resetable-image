@@ -12,9 +12,13 @@ to a CM5 and resettable in the field with no host machine.
 
 ## Architecture summary
 
-Three partitions: `bootfs` (p1, FAT32), `rootfs` (p2, ext4, the OS), `recovery`
-(p3, ext4, holding `root.img.zst` — a zerofree'd, zstd-compressed snapshot of
-the root filesystem taken at build time).
+Three partitions: `bootfs` (p1, FAT32), `rootfs` (p2, ext4, the OS) and
+`recovery` (p3, ext4). p3 holds `root.img.zst`, a zerofree'd, zstd-compressed
+snapshot of the root filesystem, and `boot.img.zst`, a snapshot of the whole
+boot partition. Both are taken at build time.
+
+Purpose: a test bench that behaves like a freshly installed Pi, so installers
+can be run and wiped repeatedly. A reset keeps nothing.
 
 The reset is split in two because you cannot safely overwrite the root filesystem
 you are currently running from:
@@ -270,6 +274,101 @@ disk errors), so it is documented prominently in the README.
 
 ---
 
+### 14. Root partition too small on a 64 GB module
+
+**Symptom:** after installing the sensor stack, root (9.4 GB) was 97% full.
+
+**Cause:** root was grown by a fixed `ROOT_GROW_MB` sized for a 32 GB module.
+Auto-resize is (correctly) off, because it would grow root over p3.
+
+**Fix:** root is now given a final size (`ROOT_SIZE_MB`, default 16 GiB), and
+recovery is 4 GiB. `ROOT_GROW_MB` still works for old build commands.
+
+---
+
+### 15. Reset left installer leftovers on the boot partition
+
+**Symptom:** after `reset-to-stock`, the boot partition still held
+`config.txt.bak.<date>` copies written by the sensor installer. These pile up
+with every test cycle.
+
+**Cause:** the reset restored only `config.txt` and `cmdline.txt` on p1. There
+was a worse hidden case: a kernel update during testing writes a new kernel and
+initramfs to p1. A root-only reset then pairs that new kernel with the old
+kernel modules on root, and the Pi boots with missing drivers.
+
+**Fix:** the build snapshots the whole boot partition (`boot.img.zst`, plus
+its exact size in `boot.img.size`). The initramfs verifies it before touching
+anything, then restores it after root. This works because the initramfs is
+already in memory. The new mode is `RESTORE_BOOT_MODE=full` (the default); the
+old `files` behaviour and `none` remain.
+
+Tested on loop-device copies of a built image:
+- a normal reset removes the root canary, the data folder, the `.bak` files,
+  an added kernel file, the `config.txt` edits and the flag, and leaves p1
+  identical to pristine;
+- no flag means nothing is touched;
+- a corrupt boot snapshot, or one of the wrong size, aborts before writing,
+  keeps the current system, clears the flag and records a `FAIL:` line;
+- an older image without `boot.img.zst` still does a root-only reset.
+
+---
+
+### 16. Ethernet to the sensor-net router took over the default route
+
+**Symptom:** plugging Ethernet into the no-internet sensor-net router cut the
+Pi's internet (which comes over Wi-Fi). The manual `nmcli` fix was lost on
+reset, because "Wired connection 1" is created at runtime.
+
+**Fix (`SENSORNET_LAN=1`):** a `sensornet-lan` keyfile in the image for `eth0`
+(`never-default` + `ignore-auto-dns`, IPv4 and IPv6), and no auto profile for
+that port. This is a feature of the test environment (internet and sensors on
+different routers), deliberately kept in the OS image and out of the software
+under test, which must not change the Pi's networking.
+
+---
+
+### 17. Leftover Rust toolchain and build cache
+
+**Symptom:** `/root/.cargo` held 205 MB, and the Rust toolchain stayed in
+`/usr` after rbw was built on first boot.
+
+**Fix:** rbw is built in a throw-away `CARGO_HOME`, and the toolchain is
+removed afterwards if the installer added it. The build also runs
+`apt-get clean` at the end, as a stock image ships with an empty package
+cache. Also fixed: desktop detection ran after the rbw section that uses it,
+so the graphical password prompt was never installed.
+
+---
+
+### 18. Zero-filled `~/.ssh/id_ed25519` on the Pi
+
+**Analysis:** zerofree only clears *unused* blocks of an unmounted
+filesystem, and the snapshot is a raw copy of a cleanly unmounted root, so
+neither can blank a live file. A power cut shortly after the key was written
+on the Pi is the likely cause. But the build copied keys with errors hidden
+(`2>/dev/null || true`) and never checked them, so a damaged key on the build
+host would have been baked in silently.
+
+**Fix:**
+- The build refuses keys that are all zero bytes or unreadable.
+- Copy errors stop the build.
+- Every imported file is compared (sha256) against its source after the build.
+- `tools/verify-image.sh` re-checks the keys inside the image.
+
+---
+
+### 19. `tools/verify-image.sh`
+
+Opens a built image read-only and checks:
+- the layout and labels;
+- both snapshots (optionally byte-for-byte against p1 and p2);
+- the hostname;
+- that nothing from the software under test is baked in;
+- the LAN profile and the SSH keys.
+
+---
+
 ## Validation status
 
 The end-to-end recovery round-trip was confirmed on a CM5: a canary file created
@@ -284,9 +383,9 @@ suppression, and desktop autologin were all confirmed on the desktop variant.
   in the snapshot and is lost on reset. Re-baseline by rebuilding from a
   provisioned system (see README).
 - **Root is a fixed size.** Auto-resize is disabled (it would grow root over the
-  recovery partition), so root is sized at build via `ROOT_GROW_MB`. It does not
-  auto-expand to fill a larger eMMC.
-- **Recovery restores root only.** The boot partition holds the recovery
-  machinery and is deliberately left untouched.
+  recovery partition), so root is sized at build via `ROOT_SIZE_MB`. The rest of
+  a larger eMMC stays unused.
+- **A power cut during the boot-partition restore** (a few seconds) leaves the
+  Pi unbootable until re-flashed.
 - **All devices flashed from one image share SSH host keys.** Fine for a single
   node; regenerate per-device if flashing several.
